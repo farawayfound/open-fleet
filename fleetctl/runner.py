@@ -254,7 +254,7 @@ class Ctx:
         answers False for a path it is not allowed to look at, which is not a
         corner case on this fleet. /etc/llmstack is drwxrwx--- root:llmstack,
         so an unprivileged run cannot stat anything inside it -- and
-        gpu-laptop-1's llama-swap.yaml, holding seven registered models, read as
+        gpu-laptop-1's llama-swap.yaml (sold 2026-12), holding seven registered models, read as
         "no seed config" to the one step whose job is to write a seed when
         there is none. /etc/sudoers.d is 0750 and told the same lie about a
         grant that was installed.

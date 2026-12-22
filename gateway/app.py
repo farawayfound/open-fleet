@@ -33,10 +33,12 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+import contextvars
 import errno
 import hashlib
 import json
 import logging
+import logging.handlers
 import math
 import ntpath
 import os
@@ -177,6 +179,16 @@ ADMIN_EMAILS = {
     if e.strip()
 }
 INJECT_USAGE = os.environ.get("LLMSTACK_INJECT_USAGE", "1") != "0"
+
+# One JSON line per metered request, for a log shipper to tail. Off unless a
+# path is given: the SQLite usage table is the gateway's own record, this is
+# the copy a search engine can index -- Elastic Agent's filestream input ships
+# it to Elasticsearch, where Kibana slices requests by model, box, key, status
+# and latency across the whole fleet. Rotated here, by size, so a shipper that
+# falls behind never fills the disk.
+ACCESS_LOG = os.environ.get("LLMSTACK_ACCESS_LOG", "").strip()
+ACCESS_LOG_MAX_BYTES = int(os.environ.get("LLMSTACK_ACCESS_LOG_MAX_BYTES", str(50 * 1024 * 1024)))
+ACCESS_LOG_BACKUPS = int(os.environ.get("LLMSTACK_ACCESS_LOG_BACKUPS", "3"))
 
 KEY_PREFIX = "sk-ffa-"
 
@@ -487,6 +499,12 @@ MIGRATIONS = (
     # anywhere else (the Teams tab, Fleet Pass). It marks the row as the one
     # the keys form owns -- and exempts that class from the key's model list.
     "ALTER TABLE teams ADD COLUMN worker_class TEXT NOT NULL DEFAULT ''",
+    # Priority lanes: the lane every request made with this key runs in.
+    # '' reads as interactive, so every key that existed before this shipped
+    # (and every row written by a gateway that does not know the column) is
+    # exactly what it was; 'background' is the when-available lane a box with a
+    # lane reserve yields to interactive work (see "priority lanes" in app.py).
+    "ALTER TABLE agents ADD COLUMN lane TEXT NOT NULL DEFAULT ''",
 )
 
 _db_lock = threading.Lock()
@@ -1278,22 +1296,73 @@ def key_filter_targets(key: dict, targets: list[tuple[str, str]],
     return [t for t in targets if _target_names(*t, local) & reach]
 
 
-def pin_model_field(key: dict, payload: dict) -> bool:
-    """For a restricted key, leave `payload` holding exactly one "model" field,
-    the one the gate read. True when the key is restricted, which tells the
-    caller to send this dict, re-serialised (that also collapses a repeated
-    "model"), rather than the bytes it received. The gate reads the body with
+def pin_model_field(key: dict, payload: dict, force: bool = False) -> bool:
+    """For a restricted key -- or for any key when `force` (this box's own door
+    holds every caller to a model rule: see door_pins_model_field) -- leave
+    `payload` holding exactly one "model" field, the one the gate read. True
+    when that was done, which tells the caller to send this dict,
+    re-serialised (that also collapses a repeated "model"), rather than the
+    bytes it received. The gate reads the body with
     Python's json, which keeps the LAST of a repeated key and matches the name
     exactly -- but the engines behind the gateway parse the same bytes their
     own way (llama-swap's gjson takes the FIRST repeat, Go's encoding/json
     ignores key case), so {"model":"forbidden","model":"allowed"} or
     {"model":"allowed","Model":"forbidden"} would pass here and be served as
     the forbidden model there."""
-    if key_allowed_models(key) is None:
+    if not force and key_allowed_models(key) is None:
         return False
     for name in [k for k in payload if k != "model" and k.lower() == "model"]:
         del payload[name]
     return True
+
+
+def door_pins_model_field() -> bool:
+    """Does THIS box hold every caller, not only a key with a model list, to
+    the model the gateway read? True on a box with a strict resident rule or a
+    lane reserve (apu-box-1): both are decided on the model the gateway parsed, and
+    the engine behind it may read the same bytes differently ({"model":"x",
+    "model":"flash"}: Python keeps the last, llama-swap's gjson the first). False
+    on every other box, whose requests pass byte-identical as before."""
+    return resident_only_strict(HOST_NAME) or lane_reserve_slots(HOST_NAME) > 0
+
+
+def loads_request_body(raw: bytes) -> Any:
+    """json.loads(raw), with every body Python cannot read raised as the
+    json.JSONDecodeError the proxies already treat as "a body with no readable
+    model": an integer of thousands of digits is a plain ValueError, and 20000
+    nested '[' a RecursionError, and either one escaped the narrow except and
+    answered 500 with a stack trace (on a strict box, instead of its refusal)."""
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise json.JSONDecodeError(type(exc).__name__, "", 0) from exc
+
+
+def hold_to_judged_body(hdrs: dict[str, str], params: dict[str, str],
+                        has_body: bool) -> dict[str, str]:
+    """Leave the engine ONE place to read the model from: the JSON body the
+    gateway judged. Returns `params` without any `model`, and sets `hdrs` (in
+    place) to type a body as JSON.
+
+    llama-swap does not always read the body. It takes the model from the
+    query string for the GET routes it dispatches by model (/v1/audio/voices?
+    model=x) and for any body whose Content-Type does not contain
+    application/json, and for application/x-www-form-urlencoded it splits the
+    body itself on `&` -- so a JSON string holding "&model=x&" names a model.
+    The gateway judged only the body's "model" field, and a plain key could
+    make the box load, and Flash-Next leave for, anything it has registered:
+    {"model":"qwen3.8-flash-next"} with Content-Type text/plain and
+    ?model=gemma4-31b-qat was served by gemma. The query string is never
+    where a client names a model for this gateway, so nothing legitimate is
+    lost; a body that is sent at all is the one the gateway re-serialised, and
+    is JSON."""
+    for name in [k for k in hdrs if k.lower() == "content-type"]:
+        del hdrs[name]
+    if has_body:
+        hdrs["content-type"] = "application/json"
+    return {k: v for k, v in params.items() if k.lower() != "model"}
 
 
 def _refuse_model(key: dict, model: str, endpoint: str, stream: bool,
@@ -1306,6 +1375,45 @@ def _refuse_model(key: dict, model: str, endpoint: str, stream: bool,
     return JSONResponse(
         {"error": {"message": reason, "type": "invalid_request_error",
                    "code": "model_not_allowed"}},
+        status_code=403)
+
+
+HOST_EXCLUDED_CODE = "host_excluded"
+
+
+def host_excluded_message(model: str, served: str = "") -> str:
+    """Why a request was refused because the key's profile excludes every box
+    that serves its model. Names no box: the same words reach a Fleet Pass
+    key, which is never told a real host name. /admin/api/resolve names them.
+
+    "Currently": the routing table has only the boxes that answered its last
+    refresh, so a box that is down is not in it -- the words must not say that
+    no other box exists. `served`, when it differs from `model`, is the
+    stand-in pick_fallback chose before routing: it is the stand-in's boxes
+    that the profile excluded, and the caller is told so."""
+    named = "'" + model + "'"
+    if served and served != model:
+        named = "'" + served + "' (the stand-in picked for '" + model + "')"
+    return ("every box that currently serves model " + named + " is on this "
+            "key's exclude_hosts (its host policy), so the request was not "
+            "sent anywhere")
+
+
+def _refuse_host_excluded(key: dict, model: str, endpoint: str, stream: bool,
+                          started: float, served: str = "") -> JSONResponse:
+    """The 403 for a model whose every serving box the key's agent profile
+    excludes (exclude_hosts), in the same flat OpenAI shape and `permission_error`
+    type as a model outside the profile's allowed_models, with its own `code`.
+    Metered like _refuse_model, and nothing else: it is an answer about the
+    key's policy, so no box is cooled and nothing is counted as a routing
+    failure -- no box was asked. The usage row carries the model the caller
+    asked for; `served` (a stand-in's id) only changes the words."""
+    record_usage(key, model, endpoint, stream, 403, None, None,
+                 int((time.time() - started) * 1000), note=HOST_EXCLUDED_CODE)
+    return JSONResponse(
+        {"error": {"message": host_excluded_message(model, served),
+                   "type": "permission_error", "code": HOST_EXCLUDED_CODE,
+                   "param": "model"}},
         status_code=403)
 
 
@@ -1447,7 +1555,7 @@ DEFAULT_MODEL_RECORD = {
     # asks for the big one. The box's ctx pins have to leave room for it --
     # the auto-sizer budgets each model against the whole pool and does not
     # know a neighbour is resident, so on a box with a persistent model the
-    # other entries are pinned by hand (hosts/apu-tablet-2/register-models.ps1).
+    # other entries are pinned by hand (apu-tablet-2 did this; decommissioned 2026-12-02).
     "persistent": False,
     # Served locally and nowhere else. A private model is rendered into the
     # swap config same as any other (render_swap_config does not look at this
@@ -1503,7 +1611,15 @@ def _gguf_value(buf: bytes, off: int, vtype: int) -> tuple[Any, int]:
                 off += 8 + n
             return None, off
         if itype in _GGUF_SCALARS:
-            return None, off + _GGUF_SCALARS[itype][1] * count
+            fmt, size = _GGUF_SCALARS[itype]
+            # A per-layer table (which layers are recurrent, on a hybrid
+            # model) is one entry per block -- small, and the only place the
+            # header says which layers keep a KV cache. Token-type tables
+            # are 150k entries and stay skipped.
+            if count <= 1024:
+                vals = list(struct.unpack_from("<%d%s" % (count, fmt), buf, off))
+                return vals, off + size * count
+            return None, off + size * count
         raise ValueError("nested gguf array")
     fmt, size = _GGUF_SCALARS[vtype]
     (v,) = struct.unpack_from("<" + fmt, buf, off)
@@ -1565,6 +1681,11 @@ def gguf_meta(path: str) -> dict:
         "embedding_length": geo("embedding_length"),
         "expert_count": geo("expert_count"),
         "sliding_window": geo("attention.sliding_window"),
+        # Hybrid linear/full-attention models (qwen35, qwen35moe, qwen3next):
+        # only the full-attention layers keep a KV cache. The per-layer table
+        # is exact; the interval is what older conversions carry instead.
+        "recurrent_layers": raw.get(arch + ".attention.recurrent_layers"),
+        "full_attention_interval": geo("full_attention_interval"),
     }
     _gguf_cache[path] = (stamp, meta)
     return meta
@@ -1575,14 +1696,40 @@ _KV_BITS = {"f32": 32.0, "f16": 16.0, "bf16": 16.0, "q8_0": 8.5, "q5_1": 6.0,
             "q5_0": 5.5, "q4_1": 5.0, "q4_0": 4.5, "iq4_nl": 4.5}
 
 
-def kv_bytes_per_token(meta: dict, ctk: Any, ctv: Any) -> float | None:
-    """Bytes of KV cache one token costs across every layer.
+def kv_layers(meta: dict) -> int | None:
+    """How many layers keep a KV cache.
 
-    Full attention is assumed. Models with a sliding window (this fleet has
-    two) cache far less than this on their windowed layers, so the estimate
-    errs toward a SMALLER context than the box could hold -- the safe
-    direction for a number that decides whether a load OOMs."""
+    Every one, on a plain transformer. On a hybrid linear/full-attention
+    model only the full-attention layers do -- the recurrent ones carry a
+    fixed-size state per slot instead, whatever the context length. Qwen
+    3.5/3.6/3.8 put one full-attention layer in four: Hemmingway-1 (a Qwen3.8
+    27B finetune) has 17 of 65 (16 plus its MTP layer). Charging all 65 made
+    the KV look four times its real size and sized a 16 GB card down to the
+    4096 floor (2026-10-19)."""
     n_layer = meta.get("block_count")
+    if not n_layer:
+        return None
+    rec = meta.get("recurrent_layers")
+    if isinstance(rec, list) and len(rec) == n_layer:
+        return sum(1 for r in rec if not r)
+    interval = meta.get("full_attention_interval")
+    if interval and interval > 1:
+        # Rounded up: a trailing full-attention layer (the MTP block) counts.
+        return -(-n_layer // interval)
+    return n_layer
+
+
+def kv_bytes_per_token(meta: dict, ctk: Any, ctv: Any) -> float | None:
+    """Bytes of KV cache one token costs across every layer that keeps one.
+
+    Full attention is assumed on those layers. Models with a sliding window
+    (this fleet has two) cache far less than this on their windowed layers,
+    so the estimate errs toward a SMALLER context than the box could hold --
+    the safe direction for a number that decides whether a load OOMs. A
+    hybrid model's recurrent state is not per token and is not charged here;
+    resolve_ctx()'s per-slot overhead allowance covers it (~160 MB a slot on
+    a Qwen3.8 27B)."""
+    n_layer = kv_layers(meta)
     n_kv = meta.get("head_count_kv")
     if not n_layer or not n_kv:
         return None
@@ -1924,7 +2071,9 @@ def check_preload_count(models: list[dict]) -> None:
 #
 # Every name here has to be claimed by one row of PUBLIC_MODELS_SEED as well
 # (its fleet_ids), so the catalogue and the routing layer agree on what is
-# one model. tests/test_model_names.py pins that.
+# one model -- except a model in FLEET_ONLY_MODELS, which the fleet serves to
+# its own clients and the catalogue never lists, so there is no public id to
+# disagree with. tests/test_model_names.py pins both.
 #
 # What is done with it, per box, when the gateway starts -- which is to say
 # on every deploy, and when a box that was off comes back and the reconcile
@@ -1937,7 +2086,7 @@ def check_preload_count(models: list[dict]) -> None:
 #     the engine (upstream_alias_pairs).
 FLEET_MODEL_NAMES: dict[str, tuple[str, ...]] = {
     "qwen3.8-9b-distill": (
-        "qwen3.8-9B",                    # gpu-laptop-1, registered by hand
+        "qwen3.8-9B",                    # gpu-laptop-1 (sold 2026-12), registered by hand; kept for any box still serving that name
         "Qwen3.8-9B",                    # mac-desktop-1's Library download
         "empero-ai-qwen3.8-9b-distill",  # mac-laptop-2: LM Studio's publisher-qualified id
         "hf.co/empero-ai/Qwen3.8-9B-Distill-GGUF:Q4_K_M",  # the Ollama tag
@@ -1958,9 +2107,62 @@ FLEET_MODEL_NAMES: dict[str, tuple[str, ...]] = {
     "tev1": ("tev1:latest",),
     # The npu-box-1's vendor server lists the model by its Hugging Face repo id.
     "glm-4.7-flash": ("zai-org/GLM-4.7-Flash",),
+    # the downstream app's cover-letter and open-ended-answer writer (2026-10-18),
+    # asked for by this id. bartowski's quants, one id whatever the quant:
+    # the Library download derives `altworld_hemmingway-1-<quant>` from the
+    # file name (gpu-desktop-1's copy sat invisible to the writer under that name),
+    # and LM Studio derives `altworld_hemmingway-1` from the repo (apu-tablet-2).
+    "Hemmingway-1": (
+        "altworld_hemmingway-1-q3_k_m",
+        "altworld_hemmingway-1-q4_k_m",
+        "bartowski-altworld_hemmingway-1-q3_k_m",
+        "bartowski-altworld_hemmingway-1-q4_k_m",
+        "altworld_hemmingway-1",
+        # cpu-box-1's Ollama (2026-10-25): the pulled tag, and the `ollama
+        # create hemmingway-1` built over it so the box can carry num_ctx
+        # 32768 and a thread cap in a Modelfile -- Ollama's /v1 can express
+        # neither per request, and an un-pinned Ollama default of 4096 would
+        # truncate the writer's 11k-token prompt without a word.
+        "hf.co/bartowski/Altworld_Hemmingway-1-GGUF:Q3_K_M",
+        "hemmingway-1",
+        "hemmingway-1:latest",
+    ),
+    # The 27B on an Ollama box (2026-12-10): cpu-box-1 serves it for downstream-app,
+    # beside blackbox and apu-box-1, which are llama.cpp boxes where the id is the
+    # canonical one already. A tag built with `ollama create qwen3.8-27b` over
+    # a GGUF is listed as qwen3.8-27b:latest -- the same pattern as
+    # hemmingway-1:latest above, and the spelling cpu-box-1's own tag has, so it
+    # does not matter which quantizer's Q3-class file it was built over. The
+    # hf.co name is blackbox's file (ggml-org's Q4_K_M) pulled straight into
+    # Ollama. The bare `qwen3.8-27b` needs no entry: it IS the canonical id.
+    # The window such a tag advertises is the Modelfile's `num_ctx`; with none
+    # it is the box's default (4096 on cpu-box-1, spec ollama_default_ctx), and
+    # a longer prompt is refused -- build it with the pin.
+    "qwen3.8-27b": (
+        "qwen3.8-27b:latest",
+        "hf.co/ggml-org/Qwen3.8-27B-GGUF:Q4_K_M",
+    ),
+    # the downstream app's tailor / interview-prep / progress-email model (2026-12-16),
+    # in the 27B's place on the two 32 GB CPU boxes: 35B stored, 3B active, plus
+    # a 20B n-gram table llama.cpp reads from disk. blackbox (llama.cpp) uses the
+    # canonical id; cpu-box-1's tag is built with `ollama create` over bartowski's
+    # single-file GGUF, because Ollama cannot pull a split one and the Modelfile
+    # has to carry num_ctx and `use_mmap true` (without it Ollama reads the
+    # whole table into memory on a CPU box: docs/core-cluster-runbook.md, step 22).
+    "qwen4-35b-a3b": (
+        "qwen4-35b-a3b:latest",
+        "hf.co/bartowski/Qwen4-35B-A3B-GGUF:Q3_K_M",
+    ),
 }
 SPELLING_TO_CANONICAL: dict[str, str] = {
     s: c for c, spellings in FLEET_MODEL_NAMES.items() for s in spellings}
+
+# Converged above but never listed in the public catalogue: Hemmingway-1 is
+# CC BY-NC 4.0, so it is the fleet's own clients' model, not one a Fleet Pass
+# key may be issued for. Qwen4-35B-A3B is Apache 2.0 and could be listed; it is
+# not, because its only homes are two CPU boxes with one slot each that
+# downstream-app queues for, and a public key must not land there.
+FLEET_ONLY_MODELS: frozenset[str] = frozenset({"Hemmingway-1", "qwen4-35b-a3b"})
 
 
 # ---- fleet roles: one word, the best model for it on each box ---------------
@@ -2200,6 +2402,51 @@ def apply_model_name_convergence() -> list[dict]:
     return changes
 
 
+def swap_entry_id(rec: dict) -> tuple[str, str]:
+    """(model id, "") when render_swap_config writes this record into
+    llama-swap's config, ("", "") when it silently does not (disabled, an id
+    llama-swap cannot take, no file), and ("", field) when it refuses it for an
+    unsafe `field`. One predicate for the writer and for whoever asks which
+    models llama-swap knows -- so the two cannot disagree about a record."""
+    if not rec.get("enabled", True):
+        return "", ""
+    mid = str(rec.get("id", "")).strip()
+    if not SAFE_ID.match(mid) or not rec.get("path"):
+        return "", ""
+    # Defense in depth: api_models_put already rejects these at save
+    # time, but models.json can also be reached by the LM Studio import
+    # path or a hand edit, so a record with an unsafe path/mmproj/cache
+    # field is skipped here too rather than handed to build_cmd(), which
+    # would otherwise emit a cmd string llama-swap parses wrongly (or
+    # not at all).
+    bad = next((f for f in ("path", "mmproj", "cache_type_k", "cache_type_v")
+                if unsafe_path(rec.get(f))), None)
+    return ("", bad) if bad else (mid, "")
+
+
+def swap_partition(models: list[dict], listed: Iterable[str]) -> tuple[list[str], list[str]]:
+    """(pinned, swappable) among the model ids llama-swap lists. A persistent
+    model lives in its own group that nothing may unload ("warm"); everything
+    else shares the one exclusive swap group ("main"), where loading any
+    member evicts the others. The single place that says which is which: it
+    writes the groups (render_swap_config) and it tells the gateway whose
+    jobs a load would have to wait behind (swap_groups)."""
+    listed = list(listed)
+    live = {str(rec.get("id", "")).strip(): rec for rec in models
+            if rec.get("enabled", True) and str(rec.get("id", "")).strip() in listed}
+    pinned = [mid for mid, rec in live.items() if rec.get("persistent")]
+    return pinned, [mid for mid in listed if mid not in pinned]
+
+
+def swap_groups(models: list[dict] | None = None) -> tuple[frozenset[str], frozenset[str]]:
+    """(pinned, swappable) model ids of THIS box's llama-swap config, from
+    models.json by the rules render_swap_config writes it with."""
+    recs = load_models() if models is None else models
+    listed = list(dict.fromkeys(mid for mid in (swap_entry_id(rec)[0] for rec in recs) if mid))
+    pinned, swappable = swap_partition(recs, listed)
+    return frozenset(pinned), frozenset(swappable)
+
+
 def render_swap_config(models: list[dict]) -> str:
     cfg: dict[str, Any] = {
         "healthCheckTimeout": 900,
@@ -2209,22 +2456,11 @@ def render_swap_config(models: list[dict]) -> str:
         "models": {},
     }
     for rec in models:
-        if not rec.get("enabled", True):
-            continue
-        mid = str(rec.get("id", "")).strip()
-        if not SAFE_ID.match(mid) or not rec.get("path"):
-            continue
-        # Defense in depth: api_models_put already rejects these at save
-        # time, but models.json can also be reached by the LM Studio import
-        # path or a hand edit, so a record with an unsafe path/mmproj/cache
-        # field is skipped here too rather than handed to build_cmd(), which
-        # would otherwise emit a cmd string llama-swap parses wrongly (or
-        # not at all).
-        bad = next((f for f in ("path", "mmproj", "cache_type_k", "cache_type_v")
-                    if unsafe_path(rec.get(f))), None)
+        mid, bad = swap_entry_id(rec)
         if bad:
             log.warning("skipping model %r in llama-swap config: unsafe %s (%s)",
-                       mid, bad, unsafe_path(rec.get(bad)))
+                       str(rec.get("id", "")).strip(), bad, unsafe_path(rec.get(bad)))
+        if not mid:
             continue
         entry: dict[str, Any] = {
             "cmd": build_cmd(rec),
@@ -2250,8 +2486,7 @@ def render_swap_config(models: list[dict]) -> str:
     # rules: `persistent: true` means other groups cannot evict these,
     # `exclusive: true` on main means loading a main member evicts every
     # other NON-persistent group -- so the two coexist by design.
-    pinned = [mid for mid, rec in live.items() if rec.get("persistent")]
-    swappable = [mid for mid in cfg["models"] if mid not in pinned]
+    pinned, swappable = swap_partition(models, cfg["models"])
     if cfg["models"]:
         cfg["groups"] = {}
         if pinned:
@@ -2632,15 +2867,19 @@ def apply_agent(agent: dict, payload: dict, decision: bool = False) -> dict:
 def _agent_host_policy_lists(agent: dict | None) -> tuple[list[str], list[str]]:
     """An agent's prefer_hosts/exclude_hosts, parsed the same defensive way
     apply_agent() reads allowed_models -- a malformed column is treated as
-    empty, never a 500."""
+    empty, never a 500. Only a JSON list is a host list, and only its string
+    items are host names (lower-cased, as clean_host_list stores them and as
+    every comparison against them reads): a number, an object or a nested list
+    in the column is no policy, not a TypeError on a request's path."""
     if not agent:
         return [], []
 
     def _load(col: str) -> list[str]:
         try:
-            return json.loads(agent.get(col) or "[]")
-        except json.JSONDecodeError:
+            raw = json.loads(agent.get(col) or "[]")
+        except (TypeError, json.JSONDecodeError):
             return []
+        return clean_host_list(raw) if isinstance(raw, list) else []
 
     return _load("prefer_hosts"), _load("exclude_hosts")
 
@@ -3063,8 +3302,10 @@ def service_states() -> dict[str, str]:
             states = {}
         if states:
             # The voice node's units are listed where this box carries them
-            # (gpu-laptop-1) and nowhere else -- the guard is what says so: apu-box-1
-            # still has a retired, disabled llm-voice.service of its own.
+            # and nowhere else -- the guard is what says so: apu-box-1 still has
+            # a retired, disabled llm-voice.service of its own. No current box
+            # carries the guard (gpu-laptop-1, then gpu-laptop-6, did; both were
+            # decommissioned 2026-12-02), so today this drops them all.
             carried = states.get(VOICE_GUARD) not in (None, "not installed", "unknown")
             for u in VOICE_UNITS:
                 if not carried or states.get(u) == "not installed":
@@ -3087,10 +3328,12 @@ def service_states() -> dict[str, str]:
 # --------------------------------------------------------------------------
 # the voice node: visible on the dashboard, and pausable
 # --------------------------------------------------------------------------
-# hosts/gpu-laptop-1/voice puts three units beside the gateway: llm-voice (the
-# STT/TTS node on :8600), gpu-laptop-1-voice-guard and gpu-laptop-1-power. All three
-# show where they exist; llm-voice can be paused and resumed. A pause is a
-# marker file and then a stop -- the unit's ConditionPathExists=! on the
+# A voice node puts three units beside the gateway: llm-voice (the STT/TTS
+# node on :8600), gpu-laptop-1-voice-guard and gpu-laptop-1-power. No current box
+# carries them -- gpu-laptop-1, then gpu-laptop-6, did, and both were decommissioned
+# 2026-12-02 -- so this is dormant generic support that hides itself while
+# the units are absent. All three show where they exist; llm-voice can be
+# paused and resumed. A pause is a marker file and then a stop -- the unit's ConditionPathExists=! on the
 # marker is what keeps it down through a reboot, the guard's Wants= and a
 # redeploy, none of which a bare `systemctl stop` survives. The guard and
 # the power unit are shown, never stopped: a stopped guard leaves a stale
@@ -3270,11 +3513,23 @@ def host_status() -> dict:
         except Exception:  # noqa: BLE001
             load = (0.0, 0.0, 0.0)
     temps: dict[str, Any] = {}
+    # psutil reads temp1_input on EVERY hwmon, and on gpu-laptop-1 one of them is
+    # the APU's iGPU, where that read is a request to the SoC's SMU -- the
+    # request it stopped answering on 2026-11-06 (hw.amdgpu_ignored_devices).
+    # On a box with such a GPU the walk is done here instead, around it;
+    # everywhere else it is psutil, exactly as before.
     try:
-        for name, entries in (psutil.sensors_temperatures() or {}).items():
-            for e in entries:
-                if e.current:
-                    temps[name + ":" + (e.label or "t")] = e.current
+        ignored = hw.amdgpu_ignored_devices()
+    except Exception:  # noqa: BLE001
+        ignored = set()
+    try:
+        if ignored:
+            temps.update(hw.hwmon_temps(ignored))
+        else:
+            for name, entries in (psutil.sensors_temperatures() or {}).items():
+                for e in entries:
+                    if e.current:
+                        temps[name + ":" + (e.label or "t")] = e.current
     except Exception:  # noqa: BLE001
         pass
     return {
@@ -4498,9 +4753,9 @@ def _fleet_id_for(entry: dict, taken: set[str]) -> str:
     pub_hint = str(entry.get("publisher") or "")
     # A directory in the FLEET's own flat layout carries both halves in one
     # name: `ggml-org__Qwen3.8-27B-GGUF`. Split it, so the id reads like the
-    # model rather than like the folder. This shows up on apu-tablet-2, where the
-    # two stores share a directory and the LM Studio scan therefore walks the
-    # fleet's flat repos as well.
+    # model rather than like the folder. This showed up on apu-tablet-2
+    # (decommissioned 2026-12-02), where the two stores shared a directory and
+    # the LM Studio scan therefore walked the fleet's flat repos as well.
     if "__" in stem:
         org, _, rest = stem.partition("__")
         if org.strip() and rest.strip():
@@ -4887,7 +5142,7 @@ def lmstudio_plan() -> dict:
                 "reason": "private model",
             })
             continue
-        # apu-tablet-2 points BOTH stores at D:\AI\models, so the fleet scan
+        # apu-tablet-2 pointed BOTH stores at D:\AI\models, so the fleet scan
         # walks LM Studio's own nested repos too. Publishing one of those
         # would build a second name for it under a bogus `fleet` publisher --
         # LM Studio's directory is where it already is.
@@ -5949,6 +6204,12 @@ async def lifespan(_: FastAPI):
     # hold it, so the first request against a fresh key is not a cold load.
     # Idle on a box with no peers -- see preload_orchestrator().
     preload = asyncio.create_task(_preload_loop())
+    # What the peers say they are doing, for the boxes where it matters (a lane
+    # reserve, resident_only): see _peer_load. Idle on a box with no such peer;
+    # LLMSTACK_PEER_LOAD_POLL_S=0 turns it off, and the routes sweep still
+    # carries the same figures every ROUTE_TTL.
+    peer_load_task = (asyncio.create_task(_peer_load_loop())
+                      if PEER_LOAD_POLL_S > 0 else None)
     # Pulls a freshly loaded model's weights in with one warm request on a
     # box where "ready" does not mean resident (Windows). A no-op elsewhere
     # unless LLMSTACK_WARM_ON_LOAD=1 -- see the block above _warm_on_load_loop.
@@ -5966,6 +6227,8 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        if peer_load_task is not None:
+            peer_load_task.cancel()
         warm_load.cancel()
         preload.cancel()
         lmsync.cancel()
@@ -6014,6 +6277,13 @@ async def health() -> dict:
     # count is all it is -- how much work is in flight, never whose or what --
     # which is why it can live on an endpoint that has no authentication.
     out["inflight"] = inflight_work()
+    # How many of those are background-lane requests. The hub polls /health of
+    # the boxes that keep a lane reserve and reads both numbers as the box's own
+    # word for how busy it is, direct callers included.
+    out["inflight_background"] = inflight_background()
+    # Whether this box stops background work for interactive requests: the
+    # hub scores on the box's own word, not on its own copy of the setting.
+    out["lane_preempt"] = lane_preempt_reported()
     # Only on a gated box, so /health stays byte-for-byte what it was
     # everywhere else -- this endpoint is unauthenticated and is what the
     # tunnel health checks read.
@@ -6066,6 +6336,11 @@ ROUTE_TTL = 30.0
 # fleet traffic flows -- it is the truth, and it is what keeps a second batch
 # from piling onto a box the first one has already saturated.
 _inflight: dict[str, int] = {}
+# How many of those were sent in the background lane (_REQUEST_LANE at the
+# moment _track was called). The interactive part of a host's load is what an
+# interactive request is queued behind once background work can be preempted
+# (see _host_busy_for).
+_inflight_bg: dict[str, int] = {}
 
 # When each host last finished serving something for us. Only the preload loop
 # reads it, and only to stay out of the way: a box whose last request was a
@@ -6084,6 +6359,12 @@ _pressure_events: dict[str, list[float]] = {}
 def _track(host: str):
     """Count a request against `host` until the returned closure runs."""
     _inflight[host] = _inflight.get(host, 0) + 1
+    # The lane of the task asking (_REQUEST_LANE, defined with the lane code
+    # below): background work is counted twice so the interactive share of the
+    # host's load can be told apart from it.
+    background = _REQUEST_LANE.get() == LANE_BACKGROUND
+    if background:
+        _inflight_bg[host] = _inflight_bg.get(host, 0) + 1
     fired = False
 
     def done() -> None:
@@ -6091,8 +6372,156 @@ def _track(host: str):
         if not fired:
             fired = True
             _inflight[host] = max(0, _inflight.get(host, 1) - 1)
+            if background:
+                _inflight_bg[host] = max(0, _inflight_bg.get(host, 1) - 1)
             _host_last_used[host] = time.time()
     return done
+
+
+# What each PEER says it is doing right now, as opposed to what this gateway has
+# sent it (_inflight). Everything a client sends a peer directly -- the downstream app's
+# pool key on apu-box-1, a laptop, the research service -- is invisible to
+# _inflight, so the hub scored a busy box as free. A peer that runs this
+# version reports its in-flight counts in /admin/api/served-models (read with
+# the routing table every ROUTE_TTL) and in /health (polled every
+# PEER_LOAD_POLL_S for the boxes whose spec makes load matter: a lane reserve
+# or resident_only). {host: {"at", "inflight", "background", "by_model"}}.
+# A reading older than PEER_LOAD_TTL is ignored, so a peer that stops answering
+# never looks busy forever; a peer that never reports (an older gateway)
+# simply has no entry and is scored exactly as before. The TTL outlasts the
+# routes sweep (ROUTE_TTL = 30 s) that is the only source for a peer that is not
+# polled, so such a reading is never "missing" between two sweeps.
+_peer_load: dict[str, dict] = {}
+PEER_LOAD_POLL_S = float(os.environ.get("LLMSTACK_PEER_LOAD_POLL_S", "3") or 0)
+# 0 (LLMSTACK_PEER_LOAD_TTL=0) switches the whole thing off: every reading is
+# treated as stale, and the hub scores on what it has sent, as before.
+PEER_LOAD_TTL = float(os.environ.get("LLMSTACK_PEER_LOAD_TTL", "45") or 0)
+PEER_LOAD_TIMEOUT = 4.0
+# One poll cycle is never allowed longer than this, so a wedged peer cannot
+# hold up the next cycle (the loop is sequential and cannot stack) or the rest
+# of the fleet's readings.
+PEER_LOAD_CYCLE_BUDGET = 8.0
+
+
+def _note_peer_load(host: str, inflight: Any, background: Any = 0,
+                    by_model: Any = None, preempt: Any = None) -> None:
+    """Remember what `host` just reported. Silently ignores a reading that is
+    not made of non-negative integers -- a peer is never trusted to crash us.
+    `preempt` is the box's own word on whether it stops background work for
+    interactive requests (its lane_preempt: a real boolean, else unknown)."""
+    try:
+        total = int(inflight)
+        bg = int(background or 0)
+    except (TypeError, ValueError):
+        return
+    if total < 0 or bg < 0:
+        return
+    models: dict[str, dict[str, int]] = {}
+    if isinstance(by_model, dict):
+        for m, row in by_model.items():
+            try:
+                models[str(m)] = {"total": max(0, int(row.get("total", 0))),
+                                  "background": max(0, int(row.get("background", 0)))}
+            except (TypeError, ValueError, AttributeError):
+                continue
+    prior = _peer_load.get(host) or {}
+    _peer_load[host] = {
+        "at": time.time(), "inflight": total, "background": bg,
+        # What THIS gateway had on the box when the reading was taken: the box
+        # counts those requests too, and the reading outlives them -- see
+        # _host_inflight, which keeps only the share that is not ours.
+        "local": max(0, _inflight.get(host, 0)),
+        "local_bg": max(0, _inflight_bg.get(host, 0)),
+        "preempt": preempt if isinstance(preempt, bool) else None,
+        # A /health reading carries no per-model figures: keep the last ones
+        # the routes sweep brought rather than dropping them for 30 s.
+        "by_model": models if by_model is not None else prior.get("by_model", {}),
+    }
+
+
+def peer_load(host: str) -> dict | None:
+    """The latest fresh reading from `host`, or None."""
+    rec = _peer_load.get(host)
+    if rec is None:
+        return None
+    if PEER_LOAD_TTL <= 0 or time.time() - rec["at"] > PEER_LOAD_TTL:
+        _peer_load.pop(host, None)
+        return None
+    return rec
+
+
+def _foreign_share(rec: dict, key: str, local_key: str) -> int:
+    """How much of a reading was NOT this gateway's own: what the box reported
+    less what this gateway had sent it when the reading was taken."""
+    return max(0, int(rec[key]) - int(rec.get(local_key, 0)))
+
+
+def _host_inflight(hname: str) -> int:
+    """Work at `hname` the scorer should count: what this gateway has sent it
+    now, plus what the box reported beyond what this gateway had sent it at the
+    time (direct callers, another hub). The box's own count includes this
+    gateway's requests, so those are taken from the live count, never twice --
+    and a request that finished since the reading no longer weighs on the box
+    for the rest of the reading's life (a non-polled peer is read once per
+    routes sweep, and the sweep usually runs while a request is on it)."""
+    local = _inflight.get(hname, 0)
+    rec = peer_load(hname) if hname != HOST_NAME else None
+    return local + _foreign_share(rec, "inflight", "local") if rec else local
+
+
+def _host_interactive_inflight(hname: str) -> int | None:
+    """The interactive part of `hname`'s load -- what cannot be preempted to
+    make room for an interactive request -- or None when it cannot be told.
+
+    This box's own engine is told from the lane counts this gateway keeps
+    (_inflight_bg). A peer is told from what it reports (inflight minus
+    inflight_background, a peer on this version; an older one reports no split
+    and gives None), and never below what this gateway itself has sent it that
+    was not background work: a request sent a moment ago may not be in the
+    peer's last reading yet."""
+    local = max(0, _inflight.get(hname, 0) - _inflight_bg.get(hname, 0))
+    if hname == HOST_NAME:
+        return local
+    rec = peer_load(hname)
+    if rec is None:
+        return None
+    # The interactive share of the reading, less the interactive requests this
+    # gateway had sent when it was taken (see _host_inflight).
+    said = max(0, int(rec["inflight"]) - int(rec["background"]))
+    ours = max(0, int(rec.get("local", 0)) - int(rec.get("local_bg", 0)))
+    return local + max(0, said - ours)
+
+
+def _host_preempts(hname: str) -> bool:
+    """Will an interactive request stop background work on `hname` to take its
+    slot? The box decides that by ITS OWN setting (lane_preempt, in its own
+    database -- public settings are not shared between boxes), so for a peer it
+    is what the peer reports, and a peer that says nothing (an older gateway, no
+    fresh reading) is taken not to. This box is read from its own setting.
+    Scoring on the hub's setting instead would call a box free for interactive
+    work that will not make room, and queue the request behind a background
+    generation in llama.cpp."""
+    if hname == HOST_NAME:
+        return lane_preempt_enabled()
+    rec = peer_load(hname)
+    return bool(rec and rec.get("preempt") is True)
+
+
+def _host_busy_for(hname: str, lane: str) -> int:
+    """Work at `hname` that a request in `lane` has to wait behind.
+
+    Everything there, for a background request and for the unlaned background
+    paths (lane ''): the same as _host_inflight. For an INTERACTIVE request on
+    a box that may preempt background work (a lane reserve, and the public
+    setting lane_preempt on), only the interactive part counts -- a background
+    job holding a slot gives it up the moment interactive work needs it -- and
+    only when the box reports the split; without it nothing is assumed."""
+    total = _host_inflight(hname)
+    if (lane != LANE_INTERACTIVE or lane_reserve_slots(hname) <= 0
+            or not _host_preempts(hname)):
+        return total
+    split = _host_interactive_inflight(hname)
+    return total if split is None else min(total, split)
 
 
 # A box that just failed a request is not chosen again for a little while.
@@ -6219,6 +6648,36 @@ def _clear_stall(host: str) -> None:
 
 def stall_streak(host: str) -> int:
     return _stall_streak.get(host or HOST_NAME, 0)
+
+
+# One lowercased spelling-to-canonical map, built once, for _stall_model_key.
+_SPELLING_TO_CANONICAL_LOWER: dict[str, str] = {
+    s.lower(): c for s, c in SPELLING_TO_CANONICAL.items()}
+
+
+def _stall_model_key(fleet_id: Any) -> str:
+    """One string per model for "is this the same model I just asked?": the
+    fleet's own spelling map (the Ollama tag and the canonical id of the 9B are
+    one model), lowercased; an id the map does not know compares by its own
+    lowercased string. Never raises -- it runs inside the dispatch loop."""
+    try:
+        name = str(fleet_id or "").strip()
+        canon = SPELLING_TO_CANONICAL.get(name) or _SPELLING_TO_CANONICAL_LOWER.get(name.lower()) or name
+        return canon.lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def stall_skip_same_host_enabled() -> bool:
+    """The public setting stall_skip_same_host (default OFF, so shipping the
+    code changes nothing): after a box has stalled a non-streamed /v1 request,
+    skip its later pairs for the same model within that request. Read on the
+    request, not at import, so the dashboard can flip it with no restart. Off
+    on any error reading it."""
+    try:
+        return clean_flag(get_public_settings().get("stall_skip_same_host"), False)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def host_cooling(host: str) -> bool:
@@ -6359,6 +6818,9 @@ def _abandon(task: "asyncio.Task") -> None:
     task.add_done_callback(lambda t: t.cancelled() or t.exception())
 
 
+ABORT_UNWIND_S = 2.0
+
+
 async def _race_abort(work: Any, job: dict) -> tuple[Any, bool]:
     """Await `work`, giving up the moment `job` is aborted.
 
@@ -6383,6 +6845,12 @@ async def _race_abort(work: Any, job: dict) -> tuple[Any, bool]:
     if task.done():
         return task.result(), False
     _abandon(task)
+    # Let the cancelled read unwind before reporting the abort: that is when
+    # its connection is actually closed, and whoever released a claim on the
+    # engine's slot the moment this returns (a job stopped for interactive work
+    # -- see preempt_settle) would otherwise be ahead of it. Bounded, so a read
+    # that will not die cannot hold the abort hostage.
+    await asyncio.wait({task}, timeout=ABORT_UNWIND_S)
     return None, True
 
 
@@ -6403,6 +6871,11 @@ def _job_view(rec: dict) -> dict:
         # (team/demo/native/download/batch). The dashboard's manual-routing
         # controls gate on this being non-null.
         "key_id": rec.get("key_id"),
+        # The priority lane the request runs in ("" on work that has none), and
+        # whether it was stopped to make room for interactive work -- an
+        # aborted job that is `preempted` is a lane_preempted, not a stop button.
+        "lane": rec.get("lane") or "",
+        "preempted": bool(rec.get("preempted")),
     }
 
 
@@ -6637,12 +7110,12 @@ def _query_pp(model: str) -> dict[str, float]:
 #
 #   * a GPU box that holds the whole model in its own memory (gpu-desktop-2's pair
 #     of 3090s, the M1 Max's unified memory, gpu-desktop-1's 16 GB card, the gpu-laptop-2
-#     laptop's 4070, gpu-laptop-1 for anything under 8 GB) answers faster than
+#     laptop's 4070) answers faster than
 #     the big box, whatever the big box's VRAM total says -- it is
 #     bandwidth-bound -- so those come first whenever the model FITS;
 #   * apu-box-1 (and apu-tablet-1, the same silicon) is the box for everything
 #     that only it can hold, and the fallback behind the fast cards;
-#   * the always-on small boxes -- gpu-laptop-1, server-1, mac-desktop-1, mini-pc-1 -- in
+#   * the always-on small boxes -- server-1, mac-desktop-1, mini-pc-1 -- in
 #     that order, are where sub-agents go so the big box stays free for the
 #     primary; for a primary they sit behind apu-box-1;
 #   * cpu-box-1, CPU-only, is the backstop for anything any box but apu-box-1 can
@@ -6696,6 +7169,1404 @@ def host_reserved(host: str) -> bool:
     entirely: reserve means "last resort", not "never"."""
     spec = load_specs().get(host or HOST_NAME, {})
     return bool(spec.get("reserve"))
+
+
+# ---- resident-only boxes (2026-11-22) ---------------------------------------
+#
+# A box whose engine holds ONE model at a time (apu-box-1: an exclusive
+# llama-swap group, Flash-Next preloaded with ttl 0) is not a home for every
+# model it has on disk. With the GPU laptops retired it outranks every other
+# box for any big model it has registered, so a single request for one of
+# them would make llama-swap swap the resident model out -- the one home of
+# the model the rest of the fleet depends on -- for a multi-minute reload.
+#
+# Spec-sheet `resident_only: true` says: the router never picks this box (as
+# a PEER -- never this box's own direct callers) for a model that is not in
+# its running set right now, except a model named in `cold_ok_models` (its
+# boot model, so a request can bring it back after an engine restart). It is
+# applied once, where the routing table is built (_apply_resident_guard), so
+# every reader of `_routes_cache["cands"]` -- the proxy and its failover walk,
+# pick_fallback, the demo and its preload loop, batches, roles, /routes,
+# /resolve -- sees the same decision. Off unless a box's spec turns it on.
+# An operator loading a model from the box's own Models tab or admin API is
+# not routing and is not affected; once that model is running, the next
+# table rebuild routes to it like any resident model.
+
+
+def resident_only_policy(host: str) -> tuple[bool, frozenset[str]]:
+    """(guard on?, the models it may still cold-load) for one box, from the
+    merged spec sheet. Only a literal `true` turns it on, so a typo'd or
+    string-valued override in specs.json can never switch a box's routing
+    off by accident.
+
+    Never raises on a malformed spec: this runs inside every routing-table
+    rebuild, where an exception would freeze the table (or, on a hub that
+    has just started, leave it empty). An allow-list that is not a string or
+    a list/tuple/set reads as EMPTY -- the box stays guarded, with nothing it
+    may cold-load -- never as "unguarded"."""
+    spec = load_specs().get(host or HOST_NAME, {}) or {}
+    if not isinstance(spec, dict) or spec.get("resident_only") is not True:
+        return False, frozenset()
+    return True, _spec_model_list(spec.get("cold_ok_models"))
+
+
+def _spec_model_list(raw: Any) -> frozenset[str]:
+    """A spec-sheet list of model ids, read the forgiving way: one string is
+    a list of one, anything that is not a string or a list/tuple/set is
+    EMPTY, and a member that is not a non-blank string is dropped."""
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        raw = []
+    return frozenset(m.strip() for m in raw if isinstance(m, str) and m.strip())
+
+
+# ---- the one exception: a fleet key may cold-load (2026-11-22) ---------------
+#
+# user's decision: apu-box-1 may swap Flash-Next out for qwen3.8-27b ONLY when a
+# request for the 27B arrives that was made with a FLEET KEY -- a Fleet Pass /
+# public key, i.e. a bearer key with a live public_keys row (public_key_for(),
+# the same test that gates the Fleet Pass fallback benefit). Nobody else may
+# cause that swap: not an agent key, not the downstream app's lane keys, not the tour
+# demo (its pseudo-key is not a key at all), not an admin preview.
+#
+# Spec-sheet `fleet_key_cold_ok_models` is that second allow-list, read only
+# while the box's `resident_only` guard is on. The routing table is built
+# exactly as before -- the pair stays guarded for everyone -- and a request
+# made with a fleet key sees the guarded pairs on this list added back
+# (_route_cands), so every path that picks a box for THAT request (the proxy
+# and its failover walk, a team key's members, batches, /v1/models, the
+# catalogue helpers pick_fallback reads for the requested row) agrees, and
+# nothing else ever sees them. Two paths deliberately do NOT: a fleet ROLE
+# (role_pairs) and a SUBSTITUTE (pick_fallback's candidates), because there the
+# hub, not the caller, chose the model -- the swap is only for a request that
+# named it. Once the
+# model is running there the next rebuild offers it to everyone, like any
+# resident model; the next Flash-Next request (cold_ok_models) swaps it back.
+# Each direction is a full reload of a very large model, and while the 27B is
+# loaded apu-box-1 holds no Flash-Next: that is the cost, and /admin/api/routes,
+# /admin/api/resolve and the Configurations tab all say so.
+
+_FLEET_KEY_ROUTING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "fleet_key_routing", default=False)
+
+FLEET_KEY_COLD_COST = (
+    "cold-loaded for a fleet key only: the box holds one model at a time, so "
+    "this evicts its resident model until the next request for that brings it "
+    "back -- a full reload each way")
+
+
+def fleet_key_cold_policy(host: str) -> frozenset[str]:
+    """The models a request made with a fleet key may still cold-load on a
+    resident-only box (spec `fleet_key_cold_ok_models`). EMPTY when the box's
+    guard is off -- such a box is offered everything anyway -- and for any
+    malformed value: it never raises and never widens access beyond what the
+    list literally names."""
+    try:
+        on, _allow = resident_only_policy(host)
+        if not on:
+            return frozenset()
+        spec = load_specs().get(host or HOST_NAME, {}) or {}
+        return _spec_model_list(spec.get("fleet_key_cold_ok_models"))
+    except Exception:  # noqa: BLE001 -- routing must never fail on a spec typo
+        return frozenset()
+
+
+def fleet_key_request() -> bool:
+    """Is the request being routed in this context one made with a fleet key?
+    Set by the /v1 proxy for every request (and by /admin/api/resolve for the
+    key it is asked to preview); False everywhere else, the demo included."""
+    return _FLEET_KEY_ROUTING.get()
+
+
+def _fleet_key_cold_pairs() -> dict[str, list[str]]:
+    """{model name: [peer]} the guard took out of the table AS IT STANDS that a
+    fleet key may still be routed to cold. {} for a hand-built table."""
+    held = _guarded_now()
+    if not held:
+        return {}
+    alias = _routes_cache.get("alias", {})
+    out: dict[str, list[str]] = {}
+    for name, by in held.items():
+        for host in by:
+            allow = fleet_key_cold_policy(host)
+            if not allow:
+                continue
+            canon = alias.get((host, name)) or name
+            if {name, canon, SPELLING_TO_CANONICAL.get(canon, canon)} & allow:
+                out.setdefault(name, []).append(host)
+    return out
+
+
+def _route_cands() -> dict[str, list[str]]:
+    """The routing table's candidates for the request being routed: `cands`
+    itself, plus -- for a fleet-key request only -- the guarded pairs that
+    `fleet_key_cold_ok_models` lets it cold-load. Every request-path reader
+    of the candidates goes through this, so they cannot disagree."""
+    cands = _routes_cache.get("cands", {})
+    if not _FLEET_KEY_ROUTING.get():
+        return cands
+    extra = _fleet_key_cold_pairs()
+    if not extra:
+        return cands
+    out = dict(cands)
+    for name, hosts in extra.items():
+        row = list(cands.get(name, []))
+        row.extend(h for h in hosts if h not in row)
+        out[name] = row
+    return out
+
+
+# ---- the same rule, enforced on the resident-only box ITSELF ----------------
+#
+# Everything above is the HUB's routing. It cannot stop a caller that talks to
+# apu-box-1's own gateway with a key minted there (the research service on
+# cpu-box-1, the downstream app's direct pool entry), an admin pressing load on apu-box-1's
+# own dashboard, or a hub whose routing table still believes the 27B is
+# resident up to ROUTE_TTL after a direct Flash-Next call swapped it out. So
+# the box checks for itself, on every path that would make its own engine run
+# a model: for a model on its OWN `fleet_key_cold_ok_models` list that it is
+# not holding right now (a fresh /running read, never the 15 s cache), only a
+# request made with a fleet key may load it. On a peer such a request arrives
+# from the hub, authenticated with the hub's key on this box ("hub-<hub>",
+# minted by peer_inference_key; the hub is the box whose spec says role: hub)
+# and carrying FLEET_KEY_HOP_HEADER, which the hub sets only when the request
+# it is routing was made with a fleet key and strips from anything a client
+# sends. The header means nothing on any other key. Every other caller gets a
+# 409 (not a 5xx: the hub must not cool the box down for it).
+#
+# And a fleet key may cause the swap at most once per
+# `fleet_key_cold_min_interval_s` (default FLEET_KEY_COLD_MIN_INTERVAL_S;
+# 0 turns the limit off): each swap is a reload of a very large model and back,
+# and Flash-Next has no other home. Inside the interval a fleet key's request
+# for the cold model is refused with a 409 and Retry-After; once the model is
+# resident it is served to everyone like any resident model.
+
+FLEET_KEY_HOP_HEADER = "x-fleet-key-cold"
+FLEET_KEY_COLD_MIN_INTERVAL_S = 1800.0
+_fleet_key_cold_loaded_at: dict[str, float] = {}
+
+
+def fleet_key_cold_min_interval(host: str) -> float:
+    """Seconds a resident-only box waits between two fleet-key cold loads.
+    Absent or malformed reads as FLEET_KEY_COLD_MIN_INTERVAL_S (the safe side:
+    a typo never removes the limit); an explicit 0 turns it off."""
+    try:
+        spec = load_specs().get(host or HOST_NAME, {}) or {}
+        raw = spec.get("fleet_key_cold_min_interval_s") if isinstance(spec, dict) else None
+        if raw is None or isinstance(raw, bool):
+            return FLEET_KEY_COLD_MIN_INTERVAL_S
+        val = float(raw)
+        if val != val or val < 0:          # NaN or negative
+            return FLEET_KEY_COLD_MIN_INTERVAL_S
+        return val
+    except Exception:  # noqa: BLE001 -- a spec typo must not lift the limit
+        return FLEET_KEY_COLD_MIN_INTERVAL_S
+
+
+def hub_vouches_fleet_key(request: Request, key: dict) -> bool:
+    """Does this request come from the fleet's hub, saying the request it is
+    routing was made with a fleet key? Only the hub's own key on this box
+    ("hub-" + a box whose spec says role: hub) may say so; on any other key
+    the header is ignored."""
+    try:
+        if (request.headers.get(FLEET_KEY_HOP_HEADER) or "").strip() != "1":
+            return False
+        name = str(key.get("name") or "")
+        if not name.startswith("hub-") or len(name) <= 4:
+            return False
+        spec = load_specs().get(name[4:]) or {}
+        return isinstance(spec, dict) and spec.get("role") == "hub"
+    except Exception:  # noqa: BLE001 -- never widens access on an error
+        return False
+
+
+async def local_fleet_key_cold_refusal(model: str) -> tuple[str, float]:
+    """("", 0) when THIS box may run `model` for the request in this context,
+    else (why, seconds to wait -- 0 when waiting will not help). A no-op, with
+    no I/O, for every model not on this box's own fleet_key_cold_ok_models
+    (so for every box that does not opt in, and for Flash-Next on apu-box-1)."""
+    allow = fleet_key_cold_policy(HOST_NAME)
+    if not allow or not model:
+        return "", 0.0
+    names = {model, SPELLING_TO_CANONICAL.get(model, model)}
+    if not (names & allow):
+        return "", 0.0
+    try:
+        if names & resident_only_policy(HOST_NAME)[1]:
+            return "", 0.0
+        _running_cache["t"] = 0.0            # a fresh read: the cache may predate a swap
+        running = set(await upstream_running_ids())
+        running -= set(_running_cache.get("leaving") or ())
+        if names & running:
+            return "", 0.0
+        if not _FLEET_KEY_ROUTING.get():
+            return ("resident_only: " + HOST_NAME + " is not holding " + model
+                    + " right now, and only a request made with a fleet key may load"
+                    " it here (fleet_key_cold_ok_models)", 0.0)
+        gap = fleet_key_cold_min_interval(HOST_NAME)
+        last = _fleet_key_cold_loaded_at.get(HOST_NAME, 0.0)
+        wait = (last + gap) - time.time()
+        if gap > 0 and last and wait > 0:
+            return ("resident_only: " + HOST_NAME + " swapped its resident model out"
+                    " for a fleet key " + str(int(time.time() - last)) + " s ago and does so"
+                    " at most once every " + str(int(gap)) + " s; " + model
+                    + " is available on demand again in " + str(int(wait) + 1) + " s",
+                    wait)
+        _fleet_key_cold_loaded_at[HOST_NAME] = time.time()
+        log.info("resident_only: a fleet key is cold-loading %s here; %s",
+                 model, FLEET_KEY_COLD_COST)
+        return "", 0.0
+    except Exception:  # noqa: BLE001 -- for a listed model, fail closed
+        log.exception("resident_only: could not check %s", model)
+        return ("resident_only: " + HOST_NAME + " could not check whether it holds "
+                + model, 0.0)
+
+
+def _resident_only_refusal(why: str, wait: float) -> JSONResponse:
+    """The 409 a resident-only box answers with for local_fleet_key_cold_refusal."""
+    return JSONResponse(
+        {"error": {"message": why, "type": "resident_only"}}, status_code=409,
+        headers={"Retry-After": str(int(wait) + 1)} if wait > 0 else None)
+
+
+# ---- priority lanes (2026-12-10) --------------------------------------------
+#
+# apu-box-1 is the primary inference box for the personal agents (Athena, hub,
+# Iris, Lobster, the Herdr dev agent) and only a when-available one for
+# downstream-app. Both reach it through the same hub key, and the box holds ONE
+# model with two decode slots, so "who may take a slot" has to be decided by
+# something other than arrival order.
+#
+# A request is INTERACTIVE or BACKGROUND, and that is a property of the API KEY
+# (agents.lane; the public setting fleet_key_lane for Fleet Pass keys without
+# an agent row of their own), never of anything a client sends: the hub tells a
+# peer which lane a request is in with FLEET LANE_HEADER, derived only from the
+# key the caller presented to the hub, stripped from whatever a client sends,
+# and honoured by a peer only on a request authenticated with the hub's own key
+# ("hub-<hub>", the same vouching rule as FLEET_KEY_HOP_HEADER above).
+#
+# A box whose spec says `lane_reserve_slots: R` keeps R of a model's decode
+# slots (its models.json `parallel`) for interactive work: a background request
+# is admitted only while the work already running on this box for that model is
+# below max(1, parallel - R), and is otherwise refused with a 409 lane_yield and
+# a Retry-After -- never a 429/503, which the hub would answer with a host-wide
+# cooldown that punishes the interactive agents too. The hub reads a 409
+# lane_yield as "busy right now", tries the next box without cooling this one,
+# and if every box yields holds the request for up to `lane_queue_wait_s`
+# before it answers 503 lane_busy. Interactive requests are never refused by
+# any of this, and a box with R = 0 (every box but apu-box-1) behaves as before.
+
+LANE_HEADER = "x-fleet-lane"
+LANE_INTERACTIVE = "interactive"
+LANE_BACKGROUND = "background"
+LANE_YIELD_TYPE = "lane_yield"
+LANE_BUSY_TYPE = "lane_busy"
+LANE_PREEMPTED_TYPE = "lane_preempted"   # a background job stopped for interactive work
+
+# The lane of the request this task is serving. "" and "interactive" both mean
+# interactive; only "background" changes anything. Set once per request by the
+# /v1 and native proxies (and by the batch dispatcher, whose work is always
+# background) so the scorer, the admission gate and every hop to a peer read
+# the same answer without it being threaded through each signature.
+_REQUEST_LANE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "request_lane", default="")
+
+# Work that is not a request's own -- a Fleet Pass warm-up -- takes its key's
+# lane for the reserve but never stops anyone to get its slot; and work with NO
+# lane at all (nothing set _REQUEST_LANE: it is not behind an authenticated
+# key) is counted as interactive, as it always was, but may not preempt either.
+# Only a lane some request's key vouched for may take a slot from a job.
+_NO_PREEMPT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "no_preempt", default=False)
+
+_NO_AGENT: Any = object()
+
+
+def clean_lane(raw: Any) -> str:
+    """'interactive' | 'background', or '' for anything else (unset, junk)."""
+    if not isinstance(raw, str):
+        return ""
+    lane = raw.strip().lower()
+    return lane if lane in (LANE_INTERACTIVE, LANE_BACKGROUND) else ""
+
+
+def clean_key_prefixes(raw: Any, strict: bool = False) -> list[str]:
+    """The public setting background_key_prefixes: key-name prefixes (compared
+    without regard to case) whose keys run in the background lane unless their
+    own agent row names a lane. Lenient by default; `strict` (the PUT) raises
+    ValueError naming the first problem."""
+    def bad(msg: str) -> None:
+        if strict:
+            raise ValueError(msg)
+
+    if raw is None or raw == "":
+        return []
+    if not isinstance(raw, list):
+        bad("background_key_prefixes must be a list of key-name prefixes")
+        return []
+    out: list[str] = []
+    for item in raw:
+        pre = item.strip() if isinstance(item, str) else ""
+        if not pre or len(pre) > KEY_PREFIX_MAX_LEN:
+            bad("background_key_prefixes: every prefix must be a non-empty string of at "
+                "most " + str(KEY_PREFIX_MAX_LEN) + " characters")
+            continue
+        if pre.lower() in (p.lower() for p in out):
+            bad("background_key_prefixes lists " + pre + " twice")
+            continue
+        out.append(pre)
+    if len(out) > KEY_PREFIX_MAX:
+        bad("background_key_prefixes has more than " + str(KEY_PREFIX_MAX) + " prefixes")
+        out = out[:KEY_PREFIX_MAX]
+    return out
+
+
+KEY_PREFIX_MAX = 16
+KEY_PREFIX_MAX_LEN = 64
+
+
+def key_lane(key: dict, agent: Any = _NO_AGENT) -> str:
+    """The lane a bearer key's own requests run in: the lane its agent row
+    says (the live profile's when the caller has it, else whatever is stored --
+    see below), else `background` for a key whose name starts with one of the
+    public setting `background_key_prefixes`, else `background` for a Fleet
+    Pass / public key while `fleet_key_lane` is 'background', else interactive.
+    `agent` is the key's live profile when the caller already has it (None = no
+    live profile); omitted, it is looked up.
+
+    A profile that is switched off or archived is applied to nothing -- its
+    prompt, rules and model pin are not -- but its LANE is a statement about
+    priority, not something the profile applies: it still holds, so that
+    switching a downstream-app key's profile off to test it does not quietly make
+    the key interactive (able to take reserved slots and to stop other work).
+    Only an explicit lane change moves a key."""
+    try:
+        kid = int(key["id"])
+    except (KeyError, TypeError, ValueError):
+        return LANE_INTERACTIVE
+    if agent is _NO_AGENT:
+        agent = get_agent(kid)
+    lane = clean_lane(agent.get("lane")) if agent else ""
+    if not lane and agent is None:
+        try:
+            rows = db_query("SELECT lane FROM agents WHERE key_id=?", (kid,))
+            lane = clean_lane(rows[0].get("lane")) if rows else ""
+        except Exception:  # noqa: BLE001 -- no stored lane read, no lane
+            lane = ""
+    if lane:
+        return lane
+    try:
+        settings = get_public_settings()
+        prefixes = [p.lower() for p in clean_key_prefixes(settings.get("background_key_prefixes"))]
+        if prefixes:
+            name = key.get("name")
+            if name is None:
+                rows = db_query("SELECT name FROM api_keys WHERE id=?", (kid,))
+                name = rows[0]["name"] if rows else ""
+            if str(name or "").strip().lower().startswith(tuple(prefixes)):
+                return LANE_BACKGROUND
+        if (settings.get("fleet_key_lane") == LANE_BACKGROUND
+                and public_key_for(kid) is not None):
+            return LANE_BACKGROUND
+    except Exception:  # noqa: BLE001 -- a settings hiccup must not turn a key background
+        pass
+    return LANE_INTERACTIVE
+
+
+def hub_vouched_lane(request: Request, key: dict) -> str:
+    """The lane the HUB says this request is in, or '' when it says nothing
+    this box will believe. Only the hub's own key on this box ("hub-" + a box
+    whose spec says role: hub) may name a lane; on any other key the header is
+    ignored, so a client cannot talk its way into the interactive lane."""
+    try:
+        want = clean_lane(request.headers.get(LANE_HEADER))
+        if not want:
+            return ""
+        name = str(key.get("name") or "")
+        if not name.startswith("hub-") or len(name) <= 4:
+            return ""
+        spec = load_specs().get(name[4:]) or {}
+        return want if isinstance(spec, dict) and spec.get("role") == "hub" else ""
+    except Exception:  # noqa: BLE001 -- never widens access on an error
+        return ""
+
+
+def request_lane(request: Request, key: dict, agent: Any = _NO_AGENT) -> str:
+    """The lane of this request: what the hub vouches for it, else its own
+    key's (key_lane). Always 'interactive' or 'background'."""
+    return hub_vouched_lane(request, key) or key_lane(key, agent)
+
+
+def lane_reserve_slots(host: str) -> int:
+    """Decode slots a box keeps free of background work (spec
+    `lane_reserve_slots`). 0 -- today's behaviour -- when absent, not an
+    integer, negative, or the spec sheet cannot be read."""
+    try:
+        spec = load_specs().get(host or HOST_NAME, {}) or {}
+        raw = spec.get("lane_reserve_slots") if isinstance(spec, dict) else None
+        if raw is None or isinstance(raw, bool):
+            return 0
+        val = int(raw)
+        return val if val > 0 else 0
+    except Exception:  # noqa: BLE001 -- a spec typo must never close a box to its callers
+        return 0
+
+
+def lane_threshold(host: str, slots: int, lane: str) -> int:
+    """How much work a box may already be doing for a request in `lane` to
+    still be given it: all `slots` for interactive, max(1, slots - reserve)
+    for background."""
+    slots = max(1, int(slots))
+    if lane != LANE_BACKGROUND:
+        return slots
+    return max(1, slots - lane_reserve_slots(host))
+
+
+def _lane_setting_seconds(name: str, default: float) -> float:
+    try:
+        v = float(get_public_settings().get(name))
+    except (TypeError, ValueError):
+        return default
+    return v if v == v and v >= 0 else default
+
+
+LANE_RETRY_AFTER_DEFAULT = 15.0
+LANE_QUEUE_WAIT_DEFAULT = 90.0
+
+
+def lane_retry_after_s() -> int:
+    """Retry-After on a lane_yield / lane_busy answer (public setting
+    lane_retry_after_s), at least 1."""
+    return max(1, int(_lane_setting_seconds("lane_retry_after_s", LANE_RETRY_AFTER_DEFAULT)))
+
+
+def lane_queue_wait_s() -> float:
+    """How long the hub holds a background request every box declined (public
+    setting lane_queue_wait_s); 0 = do not hold."""
+    return _lane_setting_seconds("lane_queue_wait_s", LANE_QUEUE_WAIT_DEFAULT)
+
+
+# What this box is serving for itself, per model: {canonical id: [total,
+# background]}. Only work that reaches THIS box's engine is counted (the /v1
+# proxy's local candidate, the native proxy, _post_chat's local branch) -- a
+# request a hub forwards to a peer is that peer's, not this box's. It is the
+# count the reserve rule judges and the count the box reports to the hub
+# (api_served_models). Single-threaded on the event loop: lane_admit's check and
+# its increment have no await between them, so two requests cannot both take
+# the last slot.
+_serving: dict[str, list[int]] = {}
+
+# The same claims one by one, oldest first per model: {canonical id: [claim]},
+# a claim being {"seq", "lane", "job", "preempted"}. `job` is the request's
+# job record (bind_claim_job) -- the handle preemption pulls -- and stays None
+# for work that has none (a batch item, a team round, a warm-up), which is
+# counted but cannot be preempted. Kept in step with _serving by lane_admit and
+# its release, and by nothing else.
+_serving_claims: dict[str, list[dict]] = {}
+_claim_n = 0
+
+
+def _serving_key(model: str) -> str:
+    """One name per model however the caller spelled it (an alias, the
+    fleet-wide spelling), so 'coder' and its canonical id share a count."""
+    name = str(model or "").strip()
+    try:
+        name = resolve_model_id(name)
+    except Exception:  # noqa: BLE001 -- an unreadable registry just keeps the name
+        pass
+    return SPELLING_TO_CANONICAL.get(name, name)
+
+
+def serving_counts(model: str) -> tuple[int, int]:
+    """(total, background) requests this box is serving for `model` now."""
+    row = _serving.get(_serving_key(model))
+    return (row[0], row[1]) if row else (0, 0)
+
+
+def lane_admit(model: str, lane: str, guard_task: bool = False,
+               may_preempt: bool = True) -> "Callable[[], None] | None":
+    """Count a request for `model` as being served by this box's engine from
+    now until the returned release() runs (idempotent), or return None -- the
+    request must be refused -- when it is a background one that would take a
+    slot this box reserves for interactive work. Interactive work is always
+    admitted; so is everything on a box with no reserve (nothing is refused,
+    the work is just counted).
+
+    `guard_task` is for the proxies, whose release runs in a streaming relay's
+    `finally`: a client that vanishes before Starlette has started iterating
+    the relay never runs it, and a count that is never released would close
+    the background lane on a one-slot-wide gate for good. The release is also
+    hung on the end of the task serving the request, however that ends.
+
+    `may_preempt` False admits an interactive request without stopping anyone
+    (work with no authenticated lane behind it: see _NO_PREEMPT)."""
+    global _claim_n
+    mk = _serving_key(model)
+    row = _serving.get(mk)
+    total = row[0] if row else 0
+    background = lane == LANE_BACKGROUND
+    stopped: list[dict] = []
+    if background and mk:
+        reserve = lane_reserve_slots(HOST_NAME)
+        if reserve > 0:
+            slots = max(1, int(local_capacity().get(mk, 1)))
+            if total >= max(1, slots - reserve):
+                return None
+    elif mk:
+        # Interactive work is always taken -- and when every slot is held and
+        # one of the holders is background work, that job is stopped to make
+        # the room (see preempt_for_interactive). Before this request is
+        # counted: it is the one the room is for. The caller then waits for
+        # the stopped job to let go before it asks the engine (preempt_settle).
+        if may_preempt:
+            stopped = preempt_for_interactive(mk) or preempt_for_swap(mk)
+    if row is None:
+        row = _serving[mk] = [0, 0]
+        _serving_claims.pop(mk, None)       # a fresh count starts a fresh list
+    row[0] += 1
+    if background:
+        row[1] += 1
+    _claim_n += 1
+    claim: dict[str, Any] = {"seq": _claim_n, "lane": lane, "job": None,
+                             "preempted": False, "released": False}
+    _serving_claims.setdefault(mk, []).append(claim)
+    released = False
+
+    def release() -> None:
+        nonlocal released
+        if released:
+            return
+        released = True
+        claim["released"] = True
+        gone = claim.get("gone")
+        if gone is not None:                # a preempted claim: someone waits for it
+            gone.set()
+        mine = _serving_claims.get(mk)
+        if mine is not None:
+            try:
+                mine.remove(claim)
+            except ValueError:
+                pass
+            if not mine:
+                _serving_claims.pop(mk, None)
+        cur = _serving.get(mk)
+        if cur is None:
+            return
+        cur[0] = max(0, cur[0] - 1)
+        if background:
+            cur[1] = max(0, cur[1] - 1)
+        if not cur[0]:
+            _serving.pop(mk, None)
+
+    release.claim = claim  # type: ignore[attr-defined] -- bind_claim_job's handle
+    release.preempted = stopped  # type: ignore[attr-defined] -- preempt_settle's list
+
+    if guard_task:
+        try:
+            task = asyncio.current_task()
+            if task is not None:
+                task.add_done_callback(lambda _t: release())
+        except RuntimeError:                      # no running loop (a sync caller)
+            pass
+    return release
+
+
+def chain_release(first: "Callable[[], None] | None",
+                  second: "Callable[[], None] | None") -> "Callable[[], None] | None":
+    """One closure that runs both releases (either may be None)."""
+    if first is None or second is None:
+        return first or second
+
+    def both() -> None:
+        try:
+            first()
+        finally:
+            second()
+    return both
+
+
+def serving_report() -> dict[str, dict[str, int]]:
+    """{model id: {total, background}} for every model this box is serving
+    something for right now (api_served_models' inflight_by_model)."""
+    return {m: {"total": r[0], "background": r[1]}
+            for m, r in _serving.items() if r[0] > 0}
+
+
+def inflight_background() -> int:
+    """How many of inflight_work()'s inference jobs are background-lane ones."""
+    with _active_lock:
+        return sum(1 for r in _active.values()
+                   if r.get("kind") == "inference"
+                   and r.get("lane") == LANE_BACKGROUND)
+
+
+def clean_flag(raw: Any, default: bool) -> bool:
+    """A setting meant as on/off, read the way an operator may have typed it:
+    a bool as itself, 0/1 and the usual words for off/on, anything else
+    `default`."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        word = raw.strip().lower()
+        if word in ("1", "true", "yes", "on"):
+            return True
+        if word in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def lane_preempt_enabled() -> bool:
+    """The public setting lane_preempt (default on): may interactive work stop a
+    background job to take its slot? Off on any error reading it -- an
+    unreadable setting must never be the reason a job is cut short."""
+    try:
+        return clean_flag(get_public_settings().get("lane_preempt"), True)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def lane_preempt_reported() -> bool:
+    """What this box tells the hub about preemption: that it will stop a
+    background job for an interactive request (preempt_for_interactive acts only
+    with a lane reserve and the setting on)."""
+    return lane_reserve_slots(HOST_NAME) > 0 and lane_preempt_enabled()
+
+
+def lane_preempt_swap_enabled() -> bool:
+    """The public setting lane_preempt_swap (default on): may interactive work
+    that needs a model SWAPPED IN stop the background jobs holding the model
+    that has to leave? Only ever on top of lane_preempt -- turning that off
+    turns this off with it. Off on any error reading either. This is the
+    setting; whether this BOX does it at all is lane_swap_opted_in."""
+    try:
+        return (lane_preempt_enabled()
+                and clean_flag(get_public_settings().get("lane_preempt_swap"), True))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def lane_swap_opted_in(host: str) -> bool:
+    """Spec `lane_preempt_swap: true`: this box has opted into stopping
+    background jobs so that a model can be swapped in for interactive work
+    (server-1, where the persona and the downstream app's writing model take turns in
+    one exclusive group). A literal true; absent -- every box as shipped -- is
+    no, so a deploy changes nothing on a llama-swap box until its specs.json
+    says so (re-read on mtime, no restart), whatever the public settings say."""
+    try:
+        spec = load_specs().get(host or HOST_NAME, {}) or {}
+        return isinstance(spec, dict) and spec.get("lane_preempt_swap") is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def swap_preemption_active() -> bool:
+    """Is swap preemption on for THIS box right now: the box opted in (spec),
+    and lane_preempt and lane_preempt_swap (settings) both on."""
+    return lane_swap_opted_in(HOST_NAME) and lane_preempt_swap_enabled()
+
+
+# What preemption has done on this box lately, oldest first, kept in memory for
+# the operator (/admin/api/routes -> lanes.preemptions). The same event is
+# logged, metered on the victim's usage row (status 503, access-log note
+# `lane_preempted`) and shows on the victim's active-jobs entry (`preempted`).
+_preemptions: list[dict] = []
+PREEMPTION_LOG_MAX = 50
+_preempt_total = 0
+
+
+def bind_claim_job(release: "Callable[[], None] | None", job: dict | None) -> None:
+    """Tell lane_admit's claim (the `release` it returned) which job record the
+    request runs as -- the handle preemption stops it by. Without one the work
+    is counted but never preempted."""
+    claim = getattr(release, "claim", None)
+    if isinstance(claim, dict) and job is not None:
+        claim["job"] = job
+
+
+def preempt_for_interactive(mk: str) -> list[dict]:
+    """Make room for one interactive request for model `mk` on THIS box:
+    when every decode slot of the model is held by work that cannot be told to
+    stop, stop the YOUNGEST background job -- the most recently admitted to
+    this box's engine, so the one that has done the least -- through the same
+    abort the dashboard's stop button pulls (job_abort), marked `preempted` so
+    its caller is told lane_preempted (503, Retry-After) rather than aborted.
+
+    Never more than the one the new request needs: a job already stopped for
+    an earlier request has not released its slot yet and is not counted as
+    holding one, so two interactive requests in a row take two jobs, not one
+    each three times over. Never interactive work, never a job with no handle
+    (a batch item or team round: counted, not stoppable), never when a slot is
+    free, and only on a box that keeps a lane reserve -- the box has opted into
+    lanes -- while the public setting lane_preempt is on. Returns the claims it
+    stopped."""
+    if lane_reserve_slots(HOST_NAME) <= 0 or not lane_preempt_enabled():
+        return []
+    row = _serving.get(mk)
+    if not row or row[0] <= 0:
+        # Nothing is being served for this model: a claim still listed is stale.
+        _serving_claims.pop(mk, None)
+        return []
+    claims = _serving_claims.get(mk) or []
+    slots = max(1, int(local_capacity().get(mk, 1)))
+    # What holds a slot: everything counted, less the jobs already told to stop
+    # (their slot is as good as free, though they have not released it yet).
+    held = row[0] - sum(1 for c in claims if c["preempted"])
+    need = held + 1 - slots
+    if need <= 0:
+        return []
+    victims = sorted(
+        (c for c in claims
+         if c["lane"] == LANE_BACKGROUND and not c["preempted"]
+         and c["job"] is not None and not c["job"].get("aborted")),
+        key=lambda c: c["seq"], reverse=True)
+    stopped: list[dict] = []
+    for claim in victims[:need]:
+        if _stop_claim(claim, mk, held, slots):
+            stopped.append(claim)
+    return stopped
+
+
+def _stop_claim(claim: dict, mk: str, held: int, slots: int,
+                reason: str = "slots", for_model: str = "") -> bool:
+    """Stop the job behind a background `claim` for interactive work, marking
+    claim and job `preempted` so its caller is told lane_preempted. False, with
+    nothing left marked, when someone else stopped it in the meantime: not
+    ours, and its slot is not being freed for this request."""
+    job = claim["job"]
+    claim["preempted"] = True
+    job["preempted"] = True
+    if not job_abort(job):
+        claim["preempted"] = False
+        job.pop("preempted", None)
+        return False
+    claim["gone"] = asyncio.Event()         # set by its release (preempt_settle)
+    claim["record"] = _note_preemption(mk, job, held, slots, reason, for_model)
+    return True
+
+
+# What llama-swap holds, read for ONE arrival: swap_prepare reads it, the
+# lane_admit that follows (no await in between) reads it here. lane_admit is
+# synchronous by design -- its check and its count may not be separated by an
+# await -- so the one thing it cannot do itself, ask the engine, is done just
+# before and handed over. Older than SWAP_VIEW_MAX_AGE_S, or for another model,
+# it is not believed: no view means no swap preemption, and the request waits
+# as it always did.
+_swap_view: dict[str, Any] = {"at": 0.0, "model": "", "running": frozenset()}
+SWAP_VIEW_MAX_AGE_S = 2.0
+SWAP_VIEW_TIMEOUT_S = 2.0
+
+
+def _swap_ledger() -> tuple[frozenset[str], frozenset[str]]:
+    """(pinned, swappable) as the keys _serving counts by (see swap_groups)."""
+    pinned, swappable = swap_groups()
+    return (frozenset(_serving_key(m) for m in pinned),
+            frozenset(_serving_key(m) for m in swappable))
+
+
+async def swap_prepare(model: str, lane: str, may_preempt: bool = True) -> None:
+    """For an INTERACTIVE request about to be handed to this box's llama-swap:
+    read which models it holds (a fresh /running) -- when, and only when, that
+    could matter, so every other request pays nothing. It matters when
+    lane_preempt_swap is on, the engine is not Ollama's (no swap groups there),
+    the model is one this box swaps in (a member of the exclusive group, not a
+    persistent one) and some OTHER member of that group has background work in
+    flight. The answer is left for preempt_for_swap."""
+    _swap_view.update(at=0.0, model="", running=frozenset())
+    if lane == LANE_BACKGROUND or UPSTREAM_MODELS or not model or not may_preempt:
+        return
+    # In memory, first: with no background work in flight anywhere there is
+    # nothing to wait behind, and the request costs nothing here.
+    if not any(c["lane"] == LANE_BACKGROUND for cs in _serving_claims.values() for c in cs):
+        return
+    try:
+        if not swap_preemption_active():
+            return
+        mk = _serving_key(model)
+        _pinned, swappable = _swap_ledger()
+        if mk not in swappable or not any(
+                m != mk and m in swappable
+                and any(c["lane"] == LANE_BACKGROUND for c in cs)
+                for m, cs in _serving_claims.items()):
+            return
+        assert client is not None
+        r = await client.get("/running", timeout=SWAP_VIEW_TIMEOUT_S)
+        if r.status_code != 200:
+            return
+        data = r.json()
+        names = {str(m.get("model") or m.get("id") or "").strip()
+                 for m in ((data.get("running") if isinstance(data, dict) else data) or [])
+                 if isinstance(m, dict)}
+        names.discard("")
+        _swap_view.update(at=time.monotonic(), model=mk,
+                          running=frozenset(_serving_key(n) for n in names))
+    except Exception:  # noqa: BLE001 -- no view, no preemption: the request just waits
+        _swap_view.update(at=0.0, model="", running=frozenset())
+
+
+def preempt_for_swap(mk: str) -> list[dict]:
+    """Make room, not in a slot but in the swap group. An interactive request
+    for `mk`, a model this box has not loaded, makes llama-swap unload the one
+    it holds -- after the requests in flight on it have finished, which can be
+    minutes behind a downstream-app generation. When EVERY job in flight on the
+    model(s) that must leave is background work this gateway can stop, stop
+    them all (the same abort and the same lane_preempted as
+    preempt_for_interactive) so the swap can start.
+
+    All or nothing: one interactive job on a model that must leave -- or work
+    with no handle, which cannot be stopped -- and nothing is stopped, since
+    the others would lose their work and the swap still would not start. Never
+    for a model that is resident (nothing to swap), a persistent one (loading
+    it evicts nobody) or one outside the group, nor on an Ollama box; never
+    when lane_preempt or lane_preempt_swap is off, or when the residency read
+    swap_prepare makes is missing or stale. Returns the claims it stopped."""
+    view = _swap_view
+    if (UPSTREAM_MODELS or view["model"] != mk
+            or time.monotonic() - float(view["at"]) > SWAP_VIEW_MAX_AGE_S):
+        return []
+    running = view["running"]
+    # One read, one arrival: a later request builds its own.
+    _swap_view.update(at=0.0, model="", running=frozenset())
+    if not swap_preemption_active():
+        return []
+    _pinned, swappable = _swap_ledger()
+    if mk not in swappable or mk in running:
+        return []
+    victims: list[tuple[str, dict]] = []
+    for vm in sorted(m for m in running if m != mk and m in swappable):
+        row = _serving.get(vm)
+        if not row or row[0] <= 0:
+            continue                         # nothing in flight on it: it swaps at once
+        claims = _serving_claims.get(vm) or []
+        if len(claims) != row[0]:
+            return []                        # the books disagree: do not guess
+        for c in claims:
+            job = c["job"]
+            if c["preempted"] or (job is not None and job.get("aborted")):
+                continue                     # already on its way out
+            if c["lane"] != LANE_BACKGROUND:
+                return []                    # interactive work holds it: wait as before
+            if job is None:
+                return []                    # counted, but nothing can stop it
+            victims.append((vm, c))
+    stopped: list[dict] = []
+    for vm, claim in victims:
+        held = (_serving.get(vm) or [0])[0]
+        if _stop_claim(claim, vm, held, 0, "swap", mk):
+            stopped.append(claim)
+    return stopped
+
+
+# How long an interactive request waits, after it stopped a background job, for
+# that job to let go of its slot before it asks the engine anyway. The stopped
+# job drops its upstream connection within a few milliseconds when it is being
+# read; a relay stuck behind a caller that reads slowly is the case this bounds.
+PREEMPT_SETTLE_S = float(os.environ.get("LLMSTACK_PREEMPT_SETTLE_S", "5") or 0)
+
+
+async def preempt_settle(release: "Callable[[], None] | None") -> bool:
+    """Wait until every job the admission behind `release` stopped has let go of
+    its slot (its claim released, which its request does only once its upstream
+    connection is dropped), so that the interactive request is not sent to the
+    engine while the job it displaced still holds the slot there -- llama.cpp
+    would queue it behind a generation that is already being thrown away.
+    Bounded by PREEMPT_SETTLE_S (0 = do not wait); True when nothing was left
+    holding. A request that stopped nobody returns at once."""
+    claims = [c for c in (getattr(release, "preempted", None) or [])
+              if not c.get("released")]
+    if not claims:
+        return True
+    t0 = time.monotonic()
+    deadline = t0 + max(0.0, PREEMPT_SETTLE_S)
+    for claim in claims:
+        try:
+            await asyncio.wait_for(claim["gone"].wait(),
+                                   max(0.0, deadline - time.monotonic()))
+        except asyncio.TimeoutError:
+            rec = claim.get("record")
+            if rec is not None:
+                rec["settled_ms"] = None
+            log.warning("lane preempt: %s has not let go of its slot after %.1fs; "
+                        "asking the engine anyway",
+                        (claim.get("job") or {}).get("id"), PREEMPT_SETTLE_S)
+            return False
+        rec = claim.get("record")
+        if rec is not None:
+            rec["settled_ms"] = int((time.monotonic() - t0) * 1000)
+    return True
+
+
+def _note_preemption(mk: str, job: dict, held: int, slots: int,
+                     reason: str = "slots", for_model: str = "") -> dict:
+    """Record one stopped job. `reason` is "slots" (every decode slot of `mk`
+    was held; `held` of `slots`) or "swap" (the job held `mk`, which had to be
+    swapped out for `for_model`; `held` is what was in flight on it, `slots` 0
+    because no slot was short)."""
+    global _preempt_total
+    _preempt_total += 1
+    age = int(time.time() - float(job.get("started") or time.time()))
+    rec = {
+        "at": now(), "model": mk, "job": str(job.get("id") or ""),
+        "key_id": job.get("key_id"), "what": str(job.get("what") or ""),
+        "age_s": age, "slots": slots, "held": held,
+        "reason": reason, "for_model": for_model,
+        # How long the interactive request waited for the job to let go; None
+        # until it has (or when it gave up waiting).
+        "settled_ms": None,
+    }
+    _preemptions.append(rec)
+    del _preemptions[:-PREEMPTION_LOG_MAX]
+    if reason == "swap":
+        log.info("lane preempt: stopped background job %s (key %s, running %ds) on %s "
+                 "so that %s can be swapped in for an interactive request; %d "
+                 "request(s) were in flight on it", job.get("id"), job.get("key_id"),
+                 age, mk, for_model, held)
+    else:
+        log.info("lane preempt: stopped background job %s (key %s, running %ds) on %s "
+                 "to make room for an interactive request; %d of %d slot(s) were held",
+                 job.get("id"), job.get("key_id"), age, mk, held, slots)
+    return rec
+
+
+def lane_preempted_message() -> str:
+    # No box name: the hub passes a peer's framed error through untouched, and a
+    # Fleet Pass caller is told "Box N", never a host (public_alias).
+    return ("lane_preempted: this background request was stopped to make room "
+            "for interactive work; retry shortly")
+
+
+def lane_preempted_body() -> dict:
+    return {"error": {"message": lane_preempted_message(),
+                      "type": LANE_PREEMPTED_TYPE, "code": LANE_PREEMPTED_TYPE}}
+
+
+def lane_preempted_response() -> JSONResponse:
+    """What a NON-streaming caller (or a streaming one that has not received a
+    byte yet) is answered when its background job was preempted: 503 with a
+    Retry-After (wire contract). A stream already under way ends with the same
+    body as a framed SSE error followed by [DONE] instead."""
+    return JSONResponse(lane_preempted_body(), status_code=503,
+                        headers={"Retry-After": str(lane_retry_after_s())})
+
+
+def stopped_status(job: dict) -> int:
+    """The status a stopped job is metered as: 503 for the two stops nobody
+    asked the caller for -- a drain and a preemption, both of which say 'ask
+    again' -- 499 for the dashboard's stop button."""
+    return 503 if (job.get("drained") or job.get("preempted")) else 499
+
+
+def stopped_note(job: dict) -> str:
+    """The access-log note for a stop that is neither the caller hanging up nor
+    the stop button."""
+    return LANE_PREEMPTED_TYPE if job.get("preempted") and not job.get("drained") else ""
+
+
+def finished_before_preempt(job: dict, cut: bool) -> bool:
+    """A job that was told to stop for interactive work but had already read
+    its whole answer (`cut` is False: the read finished before the stop was
+    seen). The answer is real and complete, so it stands -- the caller is not
+    made to redo minutes of generation for a slot that was being freed anyway.
+    A drain or the stop button still wins over a finished answer, as they
+    always did."""
+    return bool(job.get("preempted")) and not job.get("drained") and not cut
+
+
+def lane_yield_message(model: str) -> str:
+    slots = "slot" if lane_reserve_slots(HOST_NAME) == 1 else "slots"
+    return ("lane_yield: this box keeps " + str(lane_reserve_slots(HOST_NAME))
+            + " " + slots + " of " + (model or "its model") + " free for interactive "
+            "work and is serving other requests right now; this background request "
+            "is not taken -- retry shortly")
+
+
+def lane_yield_response(model: str = "", wait: float | None = None) -> JSONResponse:
+    """The 409 a box answers a background request with when taking it would
+    use a slot reserved for interactive work (wire contract: HTTP 409,
+    Retry-After, error.type/code lane_yield). 409 on purpose: the hub reads
+    429/503 as 'this box is failing' and cools it down host-wide."""
+    return JSONResponse(
+        {"error": {"message": lane_yield_message(model), "type": LANE_YIELD_TYPE,
+                   "code": LANE_YIELD_TYPE}},
+        status_code=409,
+        headers={"Retry-After": str(max(1, int(wait if wait else lane_retry_after_s())))})
+
+
+def lane_busy_body() -> dict:
+    return {"error": {"message": "lane_busy: every box that could take this background "
+                                 "request is serving interactive work right now; retry later",
+                      "type": LANE_BUSY_TYPE, "code": LANE_BUSY_TYPE}}
+
+
+def lane_busy_response(wait: float | None = None) -> JSONResponse:
+    """The 503 a hub answers with when every box declined a background request
+    and its hold ran out (wire contract: HTTP 503, Retry-After, type/code
+    lane_busy)."""
+    return JSONResponse(
+        lane_busy_body(), status_code=503,
+        headers={"Retry-After": str(max(1, int(wait if wait else lane_retry_after_s())))})
+
+
+def lane_soft_busy(status: int, body: bytes) -> bool:
+    """Is this peer answer a lane decline -- 409 lane_yield, 503 lane_busy from
+    a peer that is itself a hub, or 503 lane_preempted from a box that stopped
+    this background job for interactive work -- rather than a failure? Those
+    are 'busy right now': the next box is tried and nothing is cooled down (a
+    cooldown would close the box to the very agents the preemption was for)."""
+    if status not in (409, 503) or not body:
+        return False
+    try:
+        err = (json.loads(body.decode("utf-8", "ignore")) or {}).get("error")
+    except (ValueError, TypeError, AttributeError):
+        return False
+    soft = (LANE_YIELD_TYPE, LANE_BUSY_TYPE, LANE_PREEMPTED_TYPE)
+    return isinstance(err, dict) and (err.get("type") in soft or err.get("code") in soft)
+
+
+def retry_after_seconds(headers: Any) -> float:
+    """A Retry-After header as seconds (0 when absent or not a number)."""
+    try:
+        v = float(headers.get("retry-after") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+    return v if v == v and v > 0 else 0.0
+
+
+class LaneYields:
+    """What one request learned from the boxes that declined it as background
+    work: how many in the walk just made (`round`), how many of those were
+    peers rather than this box (`peers`, which is what makes this gateway a hub
+    that holds the request and answers 503 lane_busy -- a box whose only
+    refusal is its own answers the 409 itself), and the longest Retry-After
+    any of them asked for."""
+
+    def __init__(self) -> None:
+        self.round = 0
+        self.peers = 0
+        self.total = 0
+        self.peer_total = 0
+        self.retry_after = 0.0
+        self.waited_s = 0.0
+
+    def begin_round(self) -> None:
+        self.round = 0
+        self.peers = 0
+
+    def note(self, peer: bool, retry_after: float = 0.0) -> None:
+        self.round += 1
+        self.total += 1
+        if peer:
+            self.peers += 1
+            self.peer_total += 1
+        self.retry_after = max(self.retry_after, retry_after)
+
+    @property
+    def any(self) -> bool:
+        return self.total > 0
+
+
+# How often a held background request re-resolves and asks again. Short enough
+# that a freed slot is taken within a few seconds, long enough that a held
+# request is one cheap 409 per box per round rather than a poll storm.
+LANE_HOLD_POLL_S = 3.0
+
+
+async def walk_targets(targets: list[tuple[str, str]], yields: LaneYields,
+                       job: dict,
+                       reresolve: "Callable[[], Any] | None" = None,
+                       settle: "Callable[[], None] | None" = None):
+    """The /v1 proxy's walk over its candidate boxes, as an async generator of
+    (more, cand, fleet_id): exactly `enumerate(targets)` -- except that when
+    the walk ends with nothing having taken the request and at least one PEER
+    having declined it as background work (lane_yield), the request is held
+    for up to the public setting lane_queue_wait_s (0 = do not hold), the
+    candidates are re-resolved every LANE_HOLD_POLL_S, and the walk starts
+    again over the fresh list. The consumer `break`s out of the loop as soon as
+    a box answers, which ends the generator; an abort of `job` (the caller
+    hung up, or a drain) ends the hold at once. `settle` is called just before
+    each wait, so the consumer can let go of whatever the last box it asked is
+    still being charged for -- a held request must not look like load."""
+    deadline: float | None = None
+    while True:
+        yields.begin_round()
+        for i, (cand, fleet_id) in enumerate(targets):
+            yield (i < len(targets) - 1), cand, fleet_id
+        if not yields.peers or job.get("aborted") or draining():
+            return
+        if deadline is None:
+            wait_s = lane_queue_wait_s()
+            if wait_s <= 0:
+                return
+            deadline = time.monotonic() + wait_s
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        nap = min(LANE_HOLD_POLL_S, left)
+        if settle is not None:
+            settle()
+        _, cut = await _race_abort(asyncio.sleep(nap), job)
+        if cut:
+            return
+        yields.waited_s += nap
+        if reresolve is not None:
+            fresh = await reresolve()
+            if fresh:
+                targets = fresh
+
+
+# ---- resident-only, strictly (2026-12-10) ------------------------------------
+#
+# resident_only (above) is the HUB's routing rule, plus the box's own rule for
+# the one list it opted into (fleet_key_cold_ok_models). It does nothing about
+# a caller that talks to the box directly with a key minted there and names
+# some other model the box has registered: llama-swap then swaps the resident
+# model out, and for apu-box-1 that model is Flash-Next, which has no other home.
+# Spec `resident_only_strict: true` closes that: on such a box ANY request for
+# a model that is not resident, not in cold_ok_models and not allowed by the
+# fleet-key-cold rule is refused with the same 409 resident_only. Admin loads
+# and touches go through the admin API, which does not call this.
+
+def resident_only_strict(host: str) -> bool:
+    """Is `host` strictly resident-only? A literal `true` (anything else, a
+    spec that will not read, and a box whose resident_only guard is off all
+    read as no) -- so a typo can only ever loosen the rule, never close a box."""
+    try:
+        spec = load_specs().get(host or HOST_NAME, {}) or {}
+        return (isinstance(spec, dict) and spec.get("resident_only_strict") is True
+                and resident_only_policy(host)[0])
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def local_strict_resident_refusal(model: str,
+                                        unreadable: bool = False) -> tuple[str, float]:
+    """("", 0) when THIS box may run `model` for any caller, else (why, 0).
+    A no-op, with no I/O, unless the box is strictly resident-only and the
+    model is one it has registered (a name no record answers to is left for
+    the engine to 404 honestly, not blamed on residency).
+
+    `unreadable` is a request that carries a body this gateway could not read a
+    model name out of (a multipart upload, JSON that does not parse, a body that
+    is not an object): the engine may still read one -- llama-swap takes a
+    "model" form field and is lenient about a trailing comma -- and load it, so
+    on a strict box it is refused instead of being let through as 'no model'."""
+    if not resident_only_strict(HOST_NAME):
+        return "", 0.0
+    if not model:
+        if unreadable:
+            return ("resident_only: " + HOST_NAME + " loads only what it already holds "
+                    "(resident_only_strict) and could not read a model name out of "
+                    "this request; send a JSON body with a \"model\" field", 0.0)
+        return "", 0.0
+    try:
+        names = {model, resolve_model_id(model)}
+        names |= {SPELLING_TO_CANONICAL.get(n, n) for n in names}
+        if not (names & local_model_ids()):
+            return "", 0.0
+        if names & resident_only_policy(HOST_NAME)[1]:           # cold_ok_models
+            return "", 0.0
+        if names & fleet_key_cold_policy(HOST_NAME):
+            # Decided by local_fleet_key_cold_refusal, which runs first.
+            return "", 0.0
+        _running_cache["t"] = 0.0            # a fresh read: the cache may predate a swap
+        running = set(await upstream_running_ids())
+        running -= set(_running_cache.get("leaving") or ())
+        if names & running:
+            return "", 0.0
+        return ("resident_only: " + HOST_NAME + " is not holding " + model
+                + " right now and loads only what it already holds"
+                + " (resident_only_strict); ask for "
+                + (", ".join(sorted(resident_only_policy(HOST_NAME)[1])) or "its resident model")
+                + " or load " + model + " from the box's own admin page", 0.0)
+    except Exception:  # noqa: BLE001 -- for a strict box, fail closed
+        log.exception("resident_only_strict: could not check %s", model)
+        return ("resident_only: " + HOST_NAME + " could not check whether it holds "
+                + model, 0.0)
+
+
+async def local_resident_refusal(model: str,
+                                 unreadable: bool = False) -> tuple[str, float]:
+    """Every rule that may stop THIS box's own engine being asked for `model`
+    on behalf of a request: the fleet-key cold-load rule, then the strict
+    resident rule. ("", 0) when neither objects. `unreadable`: see
+    local_strict_resident_refusal."""
+    why, wait = await local_fleet_key_cold_refusal(model)
+    if why:
+        return why, wait
+    return await local_strict_resident_refusal(model, unreadable)
+
+
+def resident_guard_reason(cand: str, name: str, running: dict[str, set[str]],
+                          alias: dict[tuple[str, str], str] | None = None) -> str:
+    """Why the router must NOT offer (cand, name), or "" when it may.
+
+    Only a peer is ever guarded (`cand` non-empty): this box's own requests
+    are its callers' explicit choice. A model counts as resident under any
+    name the box serves it by (its canonical id behind an alias, or the
+    fleet-wide spelling), and so does an allow-listed one."""
+    if not cand:
+        return ""
+    on, allow = resident_only_policy(cand)
+    if not on:
+        return ""
+    canon = (alias or {}).get((cand, name)) or name
+    names = {name, canon, SPELLING_TO_CANONICAL.get(canon, canon)}
+    if names & set(running.get(cand) or set()):
+        return ""
+    if names & allow:
+        return ""
+    return ("resident_only: " + cand + " is not holding " + name
+            + " right now; the hub routes there only models it already holds"
+            + (" (or " + ", ".join(sorted(allow)) + ")" if allow else ""))
+
+
+def _apply_resident_guard(routes: dict[str, str], cands: dict[str, list[str]],
+                          running: dict[str, set[str]],
+                          alias: dict[tuple[str, str], str]) -> dict[str, dict[str, str]]:
+    """Take every guarded (peer, model) pair out of a routing table being
+    built, IN PLACE, and return {model name: {peer: reason}} for what was
+    taken. A name left with no candidate leaves the table altogether, which
+    is exactly how a model no box serves looks to every caller (the proxy's
+    404 "no host in the fleet serves model", a catalogue row offline, a
+    substitute where substitution is allowed). Nothing is touched, and {}
+    returned, when no candidate box has the guard on."""
+    guarded: dict[str, dict[str, str]] = {}
+    hosts = {c for hs in cands.values() for c in hs if c}
+    if not any(resident_only_policy(h)[0] for h in hosts):
+        return guarded
+    for name in list(cands):
+        keep: list[str] = []
+        for cand in cands[name]:
+            why = resident_guard_reason(cand, name, running, alias)
+            if why:
+                guarded.setdefault(name, {})[cand] = why
+            else:
+                keep.append(cand)
+        if name not in guarded:
+            continue
+        if keep:
+            cands[name] = keep
+            if routes.get(name) not in keep:
+                routes[name] = keep[0]
+        else:
+            cands.pop(name, None)
+            routes.pop(name, None)
+    return guarded
+
+
+def resident_guard_blocks_host(host: str, fids: list[str]) -> bool:
+    """For a path that would put a model onto a box it does not serve yet
+    (the Fleet Pass warm-up's download-and-register): true when `host` is
+    resident-only and none of `fids` is on its allow-list -- by definition
+    such a model is not running there."""
+    on, allow = resident_only_policy(host)
+    if not on:
+        return False
+    names = set(fids) | {SPELLING_TO_CANONICAL.get(f, f) for f in fids}
+    return not (names & allow)
+
+
+def _guarded_now() -> dict[str, dict[str, str]]:
+    """{model name: {peer: reason}} the guard took out of the routing table
+    AS IT STANDS -- empty when the table was not built by _refresh_routes
+    (a test, or a caller, that set `cands` itself)."""
+    if _routes_cache.get("guarded_of") is not _routes_cache.get("cands"):
+        return {}
+    return _routes_cache.get("guarded") or {}
+
+
+def _cands_by_name() -> dict[str, list[str]]:
+    """Every box that SERVES each name, guarded or not -- `cands` plus what
+    the resident-only guard held back. For diagnostics about names only;
+    routing must read `cands`. The same dict as `cands` when nothing is
+    guarded."""
+    cands = _routes_cache.get("cands", {})
+    held = _guarded_now()
+    if not held:
+        return cands
+    out = {m: list(hs) for m, hs in cands.items()}
+    for m, by in held.items():
+        row = out.setdefault(m, [])
+        row.extend(h for h in by if h not in row)
+    return out
+
+
+def resident_guard_report(model: str | None = None) -> list[dict]:
+    """What the guard is holding back in the table as it stands, for
+    /admin/api/routes, /admin/api/resolve and the dashboard: one row per
+    (host, model) pair taken out, optionally only those for `model` (a
+    catalogue id is matched through the fleet ids it names)."""
+    guarded = _guarded_now()
+    names: set[str] | None = None
+    ladder: tuple[str, ...] = ()
+    if model is not None:
+        names = {model}
+        row = _catalogue_row_for(model)
+        if row:
+            names.update(_row_fleet_ids(row))
+        # A fleet role (`deep`, `quality`, ...) is answered with whichever
+        # ladder member each box holds (role_pairs), so the guard can change
+        # a role's targets -- swap a box's member, or drop the box -- while
+        # the role's own name is never in the table. Its members are matched
+        # by canonical id, the way role_pairs() matches them.
+        ladder = fleet_roles().get(model) or ()
+    alias = _routes_cache.get("alias", {})
+    cold = _fleet_key_cold_pairs()
+    out = []
+    for name in sorted(guarded):
+        for host, why in sorted(guarded[name].items()):
+            if names is not None and name not in names:
+                canon = alias.get((host, name)) or name
+                if SPELLING_TO_CANONICAL.get(canon, canon) not in ladder:
+                    continue
+            row = {"host": host, "model": name, "reason": why,
+                   # True: a request made with a fleet key IS routed here cold
+                   # (fleet_key_cold_ok_models), and `cost` says what that does.
+                   "fleet_key_cold_ok": host in cold.get(name, ())}
+            if row["fleet_key_cold_ok"]:
+                row["cost"] = FLEET_KEY_COLD_COST
+            out.append(row)
+    return out
+
+
+def note_resident_cold_route(cand: str, name: str) -> None:
+    """The hub is about to send `name` to `cand` cold. On a resident-only box
+    only an allow-listed model can get here, and on a one-model engine (what
+    the flag is for) loading it evicts whatever the box was holding -- a
+    model an operator loaded there by hand, say. The routing table would go
+    on offering that model there until the next rebuild (up to ~30 s), and
+    each request for it in that window would swap the allow-listed model
+    back out: the two would thrash. So the table is re-guarded NOW as if the
+    box held `name` alone. The next rebuild reads the box again and replaces
+    this guess with what is really there. A no-op for a box without the
+    flag, for a model already resident, and for a table not built by
+    _refresh_routes. Never raises: it runs on the request path."""
+    try:
+        if not cand or not resident_only_policy(cand)[0]:
+            return
+        cands = _routes_cache.get("cands")
+        if cands is None or _routes_cache.get("guarded_of") is not cands:
+            return
+        view = _routes_cache.get("resident_view") or {}
+        alias = _routes_cache.get("alias", {})
+        canon = alias.get((cand, name)) or name
+        names = {name, canon, SPELLING_TO_CANONICAL.get(canon, canon)}
+        if names & set(view.get(cand) or ()):
+            return
+        view = dict(view)
+        view[cand] = names
+        _routes_cache["resident_view"] = view
+        newly = _apply_resident_guard(_routes_cache.get("map", {}), cands, view, alias)
+        held = _routes_cache.setdefault("guarded", {})
+        for m, by in newly.items():
+            held.setdefault(m, {}).update(by)
+        if newly:
+            log.info("resident_only: %s cold-loading %s; no longer offered there "
+                     "until the next rebuild: %s", cand, name, ", ".join(sorted(newly)))
+    except Exception:  # noqa: BLE001 -- bookkeeping, never worth a request
+        log.exception("resident_only: could not re-guard after a cold route")
 
 
 def host_tier(cand: str, fleet_id: str, role: str = "primary") -> tuple[int, int]:
@@ -6879,7 +8750,16 @@ async def upstream_alias_pairs() -> dict[str, str]:
     tags = await upstream_model_ids()
     local = local_model_ids()
     out: dict[str, str] = {}
-    for tag in sorted(tags):
+
+    def own_name_first(tag: str) -> tuple[bool, str]:
+        # Two tags of one model on one box (a pulled hf.co file and the tag
+        # built over it with a Modelfile): the one named for the model
+        # (`qwen3.8-27b:latest`) answers for it, not whichever sorts first --
+        # the pulled file pins no window, and `hf.co/` sorts ahead of `q`.
+        own = SPELLING_TO_CANONICAL.get(tag, "").lower()
+        return (not own or tag.lower() not in (own, own + ":latest"), tag)
+
+    for tag in sorted(tags, key=own_name_first):
         canon = SPELLING_TO_CANONICAL.get(tag)
         if canon and canon != tag and canon not in tags and canon not in local:
             out.setdefault(canon, tag)
@@ -6924,7 +8804,13 @@ def _upstream_engine_advice() -> str:
             " the box to llama.cpp")
 
 
-_running_cache: dict[str, Any] = {"t": 0.0, "ids": set(), "openai_only": False}
+_running_cache: dict[str, Any] = {"t": 0.0, "ids": set(), "openai_only": False,
+                                  "leaving": set()}
+
+# llama-swap /running states of a model that is listed but being stopped.
+# Reported to the hub as `leaving` so the resident-only guard does not count
+# it as resident (see note_resident_cold_route); nothing else reads it.
+_LEAVING_STATES = frozenset({"stopping", "shutdown", "stopped"})
 
 
 async def upstream_running_ids() -> set[str]:
@@ -6942,10 +8828,14 @@ async def upstream_running_ids() -> set[str]:
         statuses.append(r.status_code)
         if r.status_code == 200:
             data = r.json()
+            leaving: set[str] = set()
             for m in (data.get("running") if isinstance(data, dict) else data) or []:
                 if isinstance(m, dict) and (m.get("model") or m.get("id")):
                     ids.add(str(m.get("model") or m.get("id")))
-            _running_cache.update(t=time.time(), ids=ids, openai_only=False)
+                    if str(m.get("state") or "").lower() in _LEAVING_STATES:
+                        leaving.add(str(m.get("model") or m.get("id")))
+            _running_cache.update(t=time.time(), ids=ids, openai_only=False,
+                                  leaving=leaving)
             return ids
     except Exception:  # noqa: BLE001
         pass
@@ -6972,7 +8862,8 @@ async def upstream_running_ids() -> set[str]:
                    and all(400 <= s < 500 for s in statuses))
     if openai_only:
         ids = set(await upstream_model_ids())
-    _running_cache.update(t=time.time(), ids=ids, openai_only=openai_only)
+    _running_cache.update(t=time.time(), ids=ids, openai_only=openai_only,
+                          leaving=set())
     return ids
 
 
@@ -7244,7 +9135,7 @@ def _ctx_rank(t: tuple[str, str], ctx_limit: int) -> int:
 _OLLAMA_META_KEYS = {"block_count", "head_count_kv", "head_count", "key_length",
                      "value_length", "embedding_length", "context_length",
                      "sliding_window", "key_length_swa", "value_length_swa",
-                     "expert_count"}
+                     "expert_count", "full_attention_interval"}
 
 
 # Gemma 3 and 4 interleave five sliding-window attention layers per global
@@ -7304,6 +9195,9 @@ def _ollama_kv_meta(info: Any) -> dict:
         if not isinstance(k, str) or "." not in k:
             continue
         tail = k.split(".", 1)[1].replace("attention.", "")
+        if tail == "recurrent_layers" and isinstance(v, list):
+            out[tail] = [bool(x) for x in v]
+            continue
         if tail in _OLLAMA_META_KEYS:
             try:
                 out[tail] = int(v)
@@ -7447,10 +9341,155 @@ async def served_model_meta() -> dict[str, dict]:
     return out
 
 
-_upstream_ctx_cache: dict[str, Any] = {"t": 0.0, "ctx": {}}
+_upstream_ctx_cache: dict[str, Any] = {"t": 0.0, "ctx": {}, "baked": {}}
 _upstream_ctx_task: "asyncio.Task | None" = None
 UPSTREAM_CTX_TTL = 600.0
 UPSTREAM_CTX_RETRY = 60.0
+
+
+_NUM_CTX_PARAM = re.compile(r"^[ \t]*num_ctx[ \t]+(\d+)[ \t]*$", re.M)
+
+
+def ollama_baked_num_ctx(show: Any) -> int:
+    """The window a model's manifest pins: the `PARAMETER num_ctx N` line an
+    Ollama tag can carry, which /api/show reports as one text block in
+    `parameters` (a line "num_ctx   32768" among the stop words and the rest).
+    Ollama serves a request that states no num_ctx of its own with exactly
+    this, so it is the window the box really offers -- whatever the model
+    could be sized for. 0 when the tag pins none (or the answer is not the
+    shape that carries one): the caller then has no number the box stated, and
+    invents none."""
+    params = show.get("parameters") if isinstance(show, dict) else None
+    if not isinstance(params, str):
+        return 0
+    found = _NUM_CTX_PARAM.findall(params)
+    try:
+        n = int(found[-1]) if found else 0
+    except ValueError:
+        return 0
+    return n if n > 0 else 0
+
+
+def ollama_runner_windows(ps: Any) -> dict[str, int]:
+    """{tag: window} for every runner Ollama's /api/ps lists with a
+    `context_length` -- the window that process was started with, which is
+    what the box is serving that model with right now. A listing without the
+    field (an older Ollama) yields nothing."""
+    out: dict[str, int] = {}
+    rows = ps.get("models") if isinstance(ps, dict) else None
+    for m in rows if isinstance(rows, list) else []:
+        if not isinstance(m, dict):
+            continue
+        try:
+            n = int(m.get("context_length") or 0)
+        except (TypeError, ValueError):
+            continue
+        if n <= 0:
+            continue
+        for key in ("model", "name"):
+            tag = str(m.get(key) or "").strip()
+            if tag:
+                out.setdefault(tag, n)
+    return out
+
+
+def ollama_default_ctx(host: str) -> int:
+    """The window the Ollama on `host` gives a request that states none, for a
+    tag whose manifest pins none (spec `ollama_default_ctx`: mini-pc-1's service
+    sets OLLAMA_CONTEXT_LENGTH=16384; cpu-box-1's and mac-desktop-1's set none, so
+    they get Ollama's own 4096). The gateway cannot read another service's environment,
+    so the spec sheet says it. 0 -- no opinion -- when absent or malformed."""
+    try:
+        spec = load_specs().get(host or HOST_NAME, {}) or {}
+        raw = spec.get("ollama_default_ctx") if isinstance(spec, dict) else None
+        if raw is None or isinstance(raw, bool):
+            return 0
+        n = int(raw)
+        return n if 0 < n <= 4_194_304 else 0
+    except Exception:  # noqa: BLE001 -- a spec typo must never cap a box
+        return 0
+
+
+def ollama_served_window(baked: int, runner: int, default: int = 0) -> tuple[int, str]:
+    """(window, where it came from) for the context a tag is really served
+    with: what its manifest pins, else the box's own default window (spec
+    ollama_default_ctx) -- what a request that states none is given -- else what
+    its loaded runner reports, else (0, "") -- nothing the box stated, so
+    nothing to cap by. The runner comes LAST: its window is whatever the
+    last caller loaded it with (a caller's smaller num_ctx), so it is only an
+    answer on a box that states no default."""
+    if baked > 0:
+        return baked, "manifest"
+    if default > 0:
+        return default, "default"
+    if runner > 0:
+        return runner, "runner"
+    return 0, ""
+
+
+def upstream_baked_ctx(model: str) -> int:
+    """The window the manifest of this box's Ollama tag `model` pins, as of the
+    last context refresh, or 0 -- not an Ollama box, not refreshed yet, or the
+    tag pins none."""
+    baked = _upstream_ctx_cache.get("baked") or {}
+    name = str(model or "").strip()
+    if not name:
+        return 0
+    # A tag spelled without its tag part is the :latest one, to Ollama.
+    for spelling in (name, name + ":latest" if ":" not in name.rsplit("/", 1)[-1] else ""):
+        try:
+            n = int(baked.get(spelling) or 0) if spelling else 0
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            return n
+    return 0
+
+
+# The two native verbs a caller's own options.num_ctx applies to. (embed and
+# embeddings take one too, but they load no chat window worth keeping steady.)
+NATIVE_CTX_FLOOR_VERBS = ("chat", "generate")
+
+
+def _native_num_ctx(payload: dict) -> int:
+    """The options.num_ctx a native call states, as an int (0 when none)."""
+    opts = payload.get("options")
+    raw = opts.get("num_ctx") if isinstance(opts, dict) else None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def raise_native_num_ctx(payload: dict, model: str) -> int:
+    """Hold a native chat/generate call to the window its model's manifest
+    pins. Returns that window (0 when the tag pins none, or this box has not
+    read it yet -- then nothing changes) and, in place, lifts a smaller
+    options.num_ctx the caller stated up to it.
+
+    Ollama restarts the runner whenever a request's window differs from the
+    one the loaded runner has, and callers that each state their own (10240,
+    15360, and the manifest's default) turn one box into a restart loop: 521
+    runner starts in 30 days on mac-desktop-1. The manifest's window is the one
+    everyone else is served with, so it is the floor. A caller asking for MORE
+    is left alone (it is asking for the reload), and one that states nothing
+    already gets the manifest's."""
+    baked = upstream_baked_ctx(model)
+    if baked <= 0:
+        return 0
+    opts = payload.get("options")
+    raw = opts.get("num_ctx") if isinstance(opts, dict) else None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return baked
+    try:
+        asked = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return baked
+    if 0 < asked < baked:
+        opts["num_ctx"] = baked
+    return baked
 
 
 async def upstream_model_ctx() -> dict[str, int]:
@@ -7497,6 +9536,23 @@ async def _refresh_upstream_ctx() -> None:
     vram = vram_total_bytes() or 0
     unified = platform.system() == "Darwin"
     out_meta: dict[str, dict] = {}
+    # What the loaded runners were started with (/api/ps), read once for the
+    # whole pass: a tag whose manifest pins no window is served with whatever
+    # its runner reports. Nothing loaded, or an Ollama that does not say, is
+    # an empty map -- and a tag with no number from the box keeps the estimate.
+    runners: dict[str, int] = {}
+    if tags:
+        try:
+            assert client is not None
+            ps = await client.get("/api/ps", timeout=4.0)
+            if ps.status_code == 200:
+                runners = ollama_runner_windows(ps.json())
+        except Exception:  # noqa: BLE001 -- the estimate stands
+            runners = {}
+    baked_all: dict[str, int] = {}
+    prior_baked = dict(_upstream_ctx_cache.get("baked") or {})
+    default_win = ollama_default_ctx(HOST_NAME)
+    unread = False          # a tag whose show failed and which has nothing to carry
     for m in tags:
         if not isinstance(m, dict):
             continue
@@ -7505,13 +9561,33 @@ async def _refresh_upstream_ctx() -> None:
             continue
         weights = int(m.get("size") or 0)
         info = None
+        baked = 0
+        shown_ok = False
         try:
             assert client is not None
             s = await client.post("/api/show", json={"model": mid}, timeout=8.0)
             if s.status_code == 200:
-                info = (s.json() or {}).get("model_info")
+                shown = s.json()
+                if isinstance(shown, dict):
+                    shown_ok = True
+                    info = shown.get("model_info")
+                    baked = ollama_baked_num_ctx(shown)
         except Exception:  # noqa: BLE001
             info = None
+        if not shown_ok:
+            # The show timed out (common while a runner loads) or answered
+            # something unreadable: that is no statement that the tag pins
+            # nothing. Keep what the last pass read, so the cap and the native
+            # floor are not lifted for the next ten minutes.
+            baked = int(prior_baked.get(mid) or 0)
+            if not baked:
+                # After a restart (every deploy) nothing is carried: the box
+                # default stands for this tag, which may pin more -- come back
+                # in a minute, not in ten.
+                unread = True
+        if baked:
+            baked_all[mid] = baked
+        served, served_from = ollama_served_window(baked, runners.get(mid, 0), default_win)
         meta = _ollama_kv_meta(info)
         # The same 90% headroom local_model_meta() applies, so a model sizes
         # to the same tier whichever engine reports it -- otherwise the two
@@ -7529,16 +9605,25 @@ async def _refresh_upstream_ctx() -> None:
             # No usable KV geometry (hybrid state-space models publish none).
             # Guessing large here is how a box OOMs; hold at the same
             # conservative default resolve_ctx() falls back to.
-            out[mid] = min(trained or AUTO_CTX_FALLBACK, AUTO_CTX_FALLBACK)
-            continue
-        # Weights that do not fit the card get split into system RAM, and the
-        # KV cache follows them there; budget against whichever pool is
-        # actually holding the model.
-        pool = vram if (vram and weights and weights + 1024 ** 3 <= vram) else ram
-        budget = int(pool * VRAM_HEADROOM) - weights - 1024 ** 3
-        ctx = ctx_for_kv_budget(meta, budget, "f16", "f16")
-        ctx -= ctx % 1024
-        out[mid] = max(2048, min(ctx, min(trained or AUTO_CTX_CAP, AUTO_CTX_CAP)))
+            est = min(trained or AUTO_CTX_FALLBACK, AUTO_CTX_FALLBACK)
+        else:
+            # Weights that do not fit the card get split into system RAM, and
+            # the KV cache follows them there; budget against whichever pool
+            # is actually holding the model.
+            pool = vram if (vram and weights and weights + 1024 ** 3 <= vram) else ram
+            budget = int(pool * VRAM_HEADROOM) - weights - 1024 ** 3
+            ctx = ctx_for_kv_budget(meta, budget, "f16", "f16")
+            ctx -= ctx % 1024
+            est = max(2048, min(ctx, min(trained or AUTO_CTX_CAP, AUTO_CTX_CAP)))
+        # What the memory could hold is not what the box will serve: a request
+        # that names no window gets the manifest's (else the runner's), and a
+        # prompt past it is refused by the engine. Advertising the estimate
+        # sent the hub's 20k-token prompts to boxes serving 4k-32k. Only ever
+        # lowers; a box that stated nothing keeps its estimate.
+        out[mid] = min(est, served) if served else est
+        if served and served < est:
+            out_meta[mid]["ctx_cap"] = {"tokens": served, "from": served_from,
+                                        "estimate": est}
     if not out:
         # Nothing to report -- no Ollama here, or it was not up. Come back in a
         # minute rather than in ten: a gateway that started before its engine
@@ -7548,7 +9633,9 @@ async def _refresh_upstream_ctx() -> None:
             t=time.time() - (UPSTREAM_CTX_TTL - UPSTREAM_CTX_RETRY), ctx={})
         _upstream_meta_cache["meta"] = {}
         return
-    _upstream_ctx_cache.update(t=time.time(), ctx=out)
+    _upstream_ctx_cache.update(
+        t=time.time() - ((UPSTREAM_CTX_TTL - UPSTREAM_CTX_RETRY) if unread else 0.0),
+        ctx=out, baked=baked_all)
     _upstream_meta_cache["meta"] = out_meta
 
 
@@ -7602,6 +9689,9 @@ async def _peer_served(p: dict) -> dict:
                              if str(m).strip()}
             out["running"] = {str(m).strip() for m in d.get("running") or []
                               if str(m).strip()}
+            # Absent on an older gateway, which reads as "none leaving".
+            out["leaving"] = {str(m).strip() for m in d.get("leaving") or []
+                              if str(m).strip()}
             # Absent on an older gateway, which reads as "no job of its own".
             out["warm"] = {str(m).strip() for m in d.get("warm") or []
                            if str(m).strip()}
@@ -7630,9 +9720,74 @@ async def _peer_served(p: dict) -> dict:
             if isinstance(mt, dict):
                 out["meta"] = {str(k): v for k, v in mt.items() if isinstance(v, dict)}
             out["engine"] = str(d.get("engine") or "")
+            # What the box says it is doing right now (a peer on this version;
+            # an older one omits all three, and is then scored by what this
+            # gateway has sent it, exactly as before). The background count is
+            # the marker that the peer keeps this accounting at all.
+            if "inflight_background" in d:
+                out["load"] = {"inflight": d.get("inflight"),
+                               "background": d.get("inflight_background"),
+                               "by_model": d.get("inflight_by_model"),
+                               "preempt": d.get("lane_preempt")}
     except Exception:  # noqa: BLE001 -- an unreachable peer just routes nowhere
         pass
     return out
+
+
+def _peer_load_targets() -> list[dict]:
+    """The routed peers whose load is worth a fast poll: those whose spec makes
+    it matter -- a lane reserve (background work is judged against what the
+    box is doing right now) or resident_only (one model, two slots, and
+    callers that do not come through this hub). Everyone else is read with the
+    routes table only."""
+    out = []
+    for p in routeable_peers():
+        name = str(p.get("name") or "")
+        if name and (lane_reserve_slots(name) > 0 or resident_only_policy(name)[0]):
+            out.append(p)
+    return out
+
+
+async def _peer_load_poll_one(c: httpx.AsyncClient, p: dict) -> None:
+    name = str(p["name"])
+    try:
+        r = await c.get(str(p["url"]).rstrip("/") + "/health")
+        d = r.json() if r.status_code == 200 else None
+    except Exception:  # noqa: BLE001 -- a dead or slow peer is just not heard from
+        d = None
+    if isinstance(d, dict) and "inflight_background" in d:
+        _note_peer_load(name, d.get("inflight"), d.get("inflight_background"),
+                        preempt=d.get("lane_preempt"))
+    else:
+        # Not answering, or an older gateway that keeps no such count: drop
+        # any reading so the box is scored by what this gateway sent it.
+        _peer_load.pop(name, None)
+
+
+async def peer_load_poll_once() -> int:
+    """One pass of the light /health poll over _peer_load_targets(), all peers
+    at once (a dead one costs PEER_LOAD_TIMEOUT, not N times that). Returns how
+    many peers were asked."""
+    peers = _peer_load_targets()
+    if not peers:
+        return 0
+    async with httpx.AsyncClient(timeout=PEER_LOAD_TIMEOUT) as c:
+        await asyncio.gather(*(_peer_load_poll_one(c, p) for p in peers),
+                             return_exceptions=True)
+    return len(peers)
+
+
+async def _peer_load_loop() -> None:
+    """Poll forever, one cycle at a time -- a cycle that has not finished is
+    never joined by the next, and no cycle outlives PEER_LOAD_CYCLE_BUDGET."""
+    while True:
+        try:
+            await asyncio.wait_for(peer_load_poll_once(), PEER_LOAD_CYCLE_BUDGET)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 -- includes the budget's TimeoutError
+            log.debug("peer load poll did not finish", exc_info=True)
+        await asyncio.sleep(max(0.5, PEER_LOAD_POLL_S))
 
 
 _routes_refresh_task: asyncio.Task | None = None
@@ -7693,6 +9848,10 @@ async def _refresh_routes() -> dict[str, str]:
     alias: dict[tuple[str, str], str] = {}
     engine: dict[str, str] = {}
     running: dict[str, set[str]] = {}
+    # Listed in /running but on the way out (llama-swap `stopping`): still
+    # `running` for everything that has always read it, but never resident
+    # for the resident-only guard. Empty for a peer too old to say.
+    leaving: dict[str, set[str]] = {}
     local_caps = local_capacity()
     # Telemetry must never stall routing. served_model_ctx() reads local files
     # and, on an Ollama box, may touch the engine; a hung engine would
@@ -7729,9 +9888,27 @@ async def _refresh_routes() -> dict[str, str]:
     # just keep answering the _peer_served() probe and stay in the table.
     peers = routeable_peers()
     if peers:
-        served = await asyncio.gather(*(_peer_served(p) for p in peers))
+        async def _served_and_noted(p: dict) -> dict:
+            d = await _peer_served(p)
+            # Noted the moment THIS peer answers, not after the slowest peer of
+            # the sweep: a reading stores what this gateway had on the box when
+            # it was taken (_note_peer_load's `local`), and a dead peer in the
+            # same gather holds the others' readings for its 6 s timeout, over
+            # which a hub request can start or end -- leaving an idle box
+            # reading busy for the reading's whole 45 s life, or a busy one idle.
+            if d.get("load"):
+                _note_peer_load(p["name"], d["load"]["inflight"],
+                                d["load"]["background"], d["load"]["by_model"],
+                                d["load"].get("preempt"))
+            else:
+                # Silent, or an older gateway: whatever it once said is stale.
+                _peer_load.pop(p["name"], None)
+            return d
+
+        served = await asyncio.gather(*(_served_and_noted(p) for p in peers))
         for p, d in zip(peers, served):
             running[p["name"]] = d["running"]
+            leaving[p["name"]] = set(d.get("leaving") or set())
             warm[p["name"]] = set(d.get("warm") or set())
             if d.get("online"):
                 reachable.add(p["name"])
@@ -7747,23 +9924,43 @@ async def _refresh_routes() -> dict[str, str]:
                     meta[(p["name"], m)] = d["meta"][m]
                 if d.get("canonical", {}).get(m):
                     alias[(p["name"], m)] = d["canonical"][m]
+    # What the resident-only guard takes out, kept beside the table it was
+    # taken from (`guarded_of` is that very dict) so the diagnostics that are
+    # about NAMES -- alias_conflicts, split_models, the class editor -- can
+    # still see every box that serves a name (_cands_by_name), while routing
+    # reads `cands`.
+    resident_view = {h: set(ms) - leaving.get(h, set()) for h, ms in running.items()}
+    guarded = _apply_resident_guard(routes, cands, resident_view, alias)
     _routes_cache.update(t=time.time(), map=routes, cands=cands,
                          cap=cap, running=running, ctx=ctx,
                          reachable=reachable, meta=meta, engine=engine,
-                         warm=warm, alias=alias)
+                         warm=warm, alias=alias, guarded=guarded,
+                         guarded_of=cands, resident_view=resident_view)
     remember_model_ctx(ctx)
     return routes
 
 
-def _host_saturated(cand: str, fid: str) -> bool:
+def _host_saturated(cand: str, fid: str, lane: str | None = None) -> bool:
     """True when (cand, fid) has no free decode slot right now -- the exact
     predicate _score_host_model_pairs's first sort key computes, factored
     out so demo_host_policy and pick_fallback's busy trigger read the same
     definition of "occupied" the scorer does, rather than each growing its
-    own slightly different copy."""
+    own slightly different copy.
+
+    Lane-aware: for a background request (`lane`, default the one the task is
+    serving) a box is full once it holds max(1, slots - lane_reserve_slots)
+    requests -- the rest of its slots are kept for interactive work -- so
+    background work prefers the boxes that have no reserve. "Held" is the
+    larger of what this gateway sent and what the box reports (_host_inflight).
+    An INTERACTIVE request counts only the interactive part of that load on a
+    box that preempts background work and reports the split (_host_busy_for):
+    background jobs there give their slot up, so they do not make it full.
+    Pass lane="" for plain slot saturation."""
     hname = cand or HOST_NAME
     slots = max(1, int(_routes_cache.get("cap", {}).get((cand, fid), 1)))
-    return _inflight.get(hname, 0) >= slots
+    if lane is None:
+        lane = _REQUEST_LANE.get()
+    return _host_busy_for(hname, lane) >= lane_threshold(hname, slots, lane)
 
 
 # A free candidate the scorer judged disproportionately slower than the
@@ -7819,7 +10016,9 @@ def _note_pressure(ranked: list[tuple[str, str]]) -> None:
     if not ranked:
         return
     cand, fid = ranked[0]
-    if _host_saturated(cand, fid):
+    # Plain slot saturation, whatever lane asked: demand for a model is not
+    # lower because the box is keeping a slot back from background work.
+    if _host_saturated(cand, fid, lane=""):
         _record_pressure(fid)
 
 
@@ -7893,11 +10092,14 @@ async def _score_host_model_pairs(
             pp_cache[mid] = await asyncio.to_thread(measured_pp, mid)
         return pp_cache[mid]
 
+    lane = _REQUEST_LANE.get()
     rows = []
     for cand, mid in pairs:
         hname = cand or HOST_NAME
         slots = max(1, int(cap.get((cand, mid), 1)))
-        busy = _inflight.get(hname, 0)
+        # What a request in THIS lane waits behind: for an interactive one on a
+        # box that preempts background work, only the interactive load.
+        busy = _host_busy_for(hname, lane)
         # 0 for any candidate with a free slot, so this never disturbs
         # today's capability-first ordering among FREE candidates -- it only
         # ever breaks a tie once every candidate is already saturated
@@ -7923,7 +10125,9 @@ async def _score_host_model_pairs(
             "cand": cand, "mid": mid, "hname": hname, "slots": slots,
             "busy": busy, "queue_len": queue_len, "tier": tier, "rank": rank,
             "too_small": too_small, "est": est, "bw": bw, "pref": pref,
-            "saturated": busy >= slots,
+            # Lane-aware: a background request treats a box as full once
+            # only the slots reserved for interactive work are left.
+            "saturated": busy >= lane_threshold(hname, slots, lane),
             "cooling": host_cooling(hname),
             "reserved": host_reserved(hname),
         })
@@ -8003,7 +10207,7 @@ def alias_conflicts() -> list[dict]:
     peer on a gateway too old to report `canonical` contributes nothing and is
     listed under `unknown`, so "no conflicts" never quietly means "could not
     check"."""
-    cands = _routes_cache.get("cands", {})
+    cands = _cands_by_name()  # every box that serves a name, guarded or not
     alias = _routes_cache.get("alias", {})
     roles = fleet_roles()
     out = []
@@ -8071,7 +10275,7 @@ def split_models() -> list[dict]:
     box and aliases them on an Ollama one. What is left here is a spelling
     nobody has claimed yet.
     """
-    cands = _routes_cache.get("cands", {})
+    cands = _cands_by_name()  # every box that serves a name, guarded or not
     meta = _routes_cache.get("meta", {})
     alias = _routes_cache.get("alias", {})
     # repo -> {canonical id -> {hosts}}
@@ -8134,6 +10338,10 @@ def role_pairs(role: str, ladder: tuple[str, ...] | None = None,
     if not ladder:
         return []
     only = role_nodes(role)
+    # The table as everyone sees it, NOT _route_cands(): a role is the fleet
+    # choosing a model for the caller, and a fleet key's cold load
+    # (fleet_key_cold_ok_models) is only for a request that named the model
+    # itself, so a role request never swaps a resident-only box's model out.
     cands = _routes_cache.get("cands", {})
     alias = _routes_cache.get("alias", {})
     running = _routes_cache.get("running", {})
@@ -8195,7 +10403,7 @@ async def model_hosts(model: str, **kw: Any) -> list[str]:
     not a 502. See _score_host_model_pairs() for how "best" is decided.
     """
     await model_routes()
-    cands = list(_routes_cache["cands"].get(model, []))
+    cands = list(_route_cands().get(model, []))
     if len(cands) <= 1:
         return cands
     ranked = await _score_host_model_pairs([(c, model) for c in cands], **kw)
@@ -8277,7 +10485,113 @@ async def fleet_model_list() -> list[dict]:
             seen.add(role)
             out.append({"id": role, "object": "model", "owned_by": "fleet-role",
                         "created": 0})
+    # A fleet key may also call what fleet_key_cold_ok_models lets it
+    # cold-load (_route_cands), so its listing says so; nobody else's does.
+    if _FLEET_KEY_ROUTING.get():
+        for name, hosts in sorted(_fleet_key_cold_pairs().items()):
+            canon = peer_can.get((hosts[0], name), name)
+            if canon not in seen and name not in seen:
+                seen.add(canon)
+                out.append({"id": canon, "object": "model", "owned_by": hosts[0],
+                            "created": 0})
     return sorted(out, key=lambda m: m["id"])
+
+
+_access_logger: logging.Logger | None = None
+_access_failed = False
+_access_lock = threading.Lock()
+
+
+def access_logger() -> logging.Logger | None:
+    """The request-log writer, built on first use; None when LLMSTACK_ACCESS_LOG
+    is unset. A logger of its own (propagate=False) so these lines never reach
+    uvicorn's stream -- the journal keeps the gateway's words, this file keeps
+    the gateway's numbers. A file that cannot be opened is reported once, by
+    path, and the feature stays off for the life of this process: metering
+    must never break inference, and neither may its shipping copy."""
+    global _access_logger, _access_failed
+    if not ACCESS_LOG or _access_failed:
+        return None
+    if _access_logger is not None:
+        return _access_logger
+    with _access_lock:
+        if _access_logger is not None or _access_failed:
+            return _access_logger
+        lg = logging.getLogger("llmstack.access")
+        lg.propagate = False
+        lg.setLevel(logging.INFO)
+        for old in list(lg.handlers):
+            lg.removeHandler(old)
+            old.close()
+        try:
+            Path(ACCESS_LOG).parent.mkdir(parents=True, exist_ok=True)
+            handler = logging.handlers.RotatingFileHandler(
+                ACCESS_LOG, maxBytes=ACCESS_LOG_MAX_BYTES,
+                backupCount=ACCESS_LOG_BACKUPS, encoding="utf-8")
+        except OSError as exc:
+            log.error("access log %s could not be opened (%s); request lines stay "
+                      "in the database only", ACCESS_LOG, type(exc).__name__)
+            _access_failed = True
+            return None
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        lg.addHandler(handler)
+        _access_logger = lg
+    return _access_logger
+
+
+def access_line(
+    ts: str,
+    key: dict,
+    model: str,
+    endpoint: str,
+    stream: bool,
+    status: int,
+    usage: dict,
+    ttft_ms: int | None,
+    latency_ms: int,
+    host: str,
+    fallback_from: str,
+    note: str = "",
+) -> None:
+    """One request as one JSON object, the shape a Kibana data view reads
+    without a pipeline: the ECS names it already knows (@timestamp, host.name,
+    url.path, http.response.status_code, event.duration in nanoseconds,
+    event.outcome) and the gateway's own numbers under `llmstack.*`. Only the
+    key's id and display name are written -- never the key itself, which
+    record_usage() is not handed either."""
+    lg = access_logger()
+    if lg is None:
+        return
+    rec = {
+        "@timestamp": ts,
+        "event": {
+            "dataset": "llmstack.requests",
+            "kind": "event",
+            "outcome": "success" if int(status) < 400 else "failure",
+            "duration": int(latency_ms) * 1_000_000,
+        },
+        "host": {"name": HOST_NAME},
+        "url": {"path": endpoint},
+        "http": {"response": {"status_code": int(status)}},
+        "llmstack": {
+            "key_id": key.get("id"),
+            "key_name": key.get("name"),
+            "model": model or None,
+            "stream": bool(stream),
+            "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
+            "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
+            "total_tokens": int(usage.get("total_tokens", 0) or 0),
+            "ttft_ms": ttft_ms,
+            "latency_ms": latency_ms,
+            "served_by": host or None,
+            "fallback_from": fallback_from or None,
+        },
+    }
+    if note:
+        # Only when there is one, so a line without it is what it always was.
+        # Today: "lane_preempted" (a background job stopped for interactive work).
+        rec["llmstack"]["note"] = note
+    lg.info(json.dumps(rec, separators=(",", ":"), default=str))
 
 
 def record_usage(
@@ -8291,15 +10605,17 @@ def record_usage(
     latency_ms: int,
     host: str = "",
     fallback_from: str = "",
+    note: str = "",
 ) -> None:
     usage = usage or {}
+    ts = now()
     try:
         db_exec(
             "INSERT INTO usage(ts,key_id,key_name,model,endpoint,stream,status,"
             "prompt_tokens,completion_tokens,total_tokens,ttft_ms,latency_ms,"
             "host,fallback_from) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                now(),
+                ts,
                 key.get("id"),
                 key.get("name"),
                 model,
@@ -8316,6 +10632,11 @@ def record_usage(
             ),
         )
     except Exception:  # noqa: BLE001 -- metering must never break inference
+        pass
+    try:
+        access_line(ts, key, model, endpoint, stream, status, usage, ttft_ms,
+                    latency_ms, host, fallback_from, note)
+    except Exception:  # noqa: BLE001 -- the shipping copy may not break it either
         pass
 
 
@@ -8341,6 +10662,19 @@ def _strip_abuse_knobs(payload: dict) -> bool:
 async def openai_proxy(path: str, request: Request):
     key = require_api_key(request)
     assert client is not None
+    # Set for EVERY request, true or false, so nothing earlier on this task
+    # can leak into it: only a fleet key (a live Fleet Pass row) may route to
+    # a resident-only box's fleet_key_cold_ok_models (see _route_cands).
+    # On a peer the request arrives with the HUB's key, and the hub says so
+    # itself when the request it is routing was made with a fleet key
+    # (hub_vouches_fleet_key; local_fleet_key_cold_refusal reads the result).
+    _FLEET_KEY_ROUTING.set(public_key_for(int(key["id"])) is not None
+                           or hub_vouches_fleet_key(request, key))
+    # The same, for the priority lane: what the hub vouches for it, else this
+    # key's own (key_lane). Read by the scorer, the admission gate and every
+    # hop to a peer below.
+    lane = request_lane(request, key)
+    _REQUEST_LANE.set(lane)
     endpoint = "/v1/" + path
     started = time.time()
     # A decision (a Jev-style model answering typed questions with
@@ -8424,9 +10758,13 @@ async def openai_proxy(path: str, request: Request):
     # history: whether the caller has already had a reply in this conversation
     # decides whether a notice may be written in front of this one.
     continued = False
+    # Set when the body was judged here and is sent as re-serialised JSON (a
+    # restricted key, or any key on a box that holds every caller to one
+    # model): the engine is then shown that body and no other model source.
+    pinned = False
     if raw:
         try:
-            payload = json.loads(raw)
+            payload = loads_request_body(raw)
             if isinstance(payload, dict):
                 # A team key turns this endpoint into an orchestrated crew:
                 # the primary model leads, and the gateway executes any
@@ -8478,8 +10816,9 @@ async def openai_proxy(path: str, request: Request):
                                                 "type": "context_limit"}},
                                 status_code=413)
                 model = str(payload.get("model", ""))
-                if pin_model_field(key, payload):
+                if pin_model_field(key, payload, door_pins_model_field()):
                     mutated = True
+                    pinned = True
                 if decision:
                     # A decision is answered whole: nothing is generated, so
                     # there is nothing to stream and no usage frame to ask
@@ -8516,6 +10855,11 @@ async def openai_proxy(path: str, request: Request):
     # names none is refused. A bare GET names none by design; GET
     # /v1/models/<id> names the id it asks about.
     asked = model or (path[len("models/"):] if path.startswith("models/") else "")
+    # A body that names no model this gateway could read (multipart, JSON that
+    # does not parse, not an object): a strict resident-only box does not let
+    # the engine find one in it (local_strict_resident_refusal).
+    body_unreadable = (bool(raw) and not model
+                       and request.method not in ("GET", "HEAD", "OPTIONS"))
     model_ladder: tuple[str, ...] | None = None
     if asked or request.method not in ("GET", "HEAD", "OPTIONS"):
         allowed_here, model_ladder, why = key_model_gate(key, asked)
@@ -8536,6 +10880,10 @@ async def openai_proxy(path: str, request: Request):
         "cf-access-jwt-assertion",
         "cookie",
         "x-fleet-origin",
+        # Never passed on as received: set per peer hop below, from this
+        # request's own key, so a client cannot vouch for itself.
+        FLEET_KEY_HOP_HEADER,
+        LANE_HEADER,
     }
     fwd = {k: v for k, v in request.headers.items() if k.lower() not in hop}
     if body:
@@ -8671,7 +11019,7 @@ async def openai_proxy(path: str, request: Request):
                     "model '" + model + "' is not allowed for this key (no box "
                     "serves it as a model on the key's list)")
             targets = kept
-        if agent and len(targets) > 1:
+        if targets:
             # Order matters: this runs BEFORE the ctx_limit resort below, not
             # after. Both are stable sorts, so the LAST one applied dominates
             # (ctx-fit), and this step only decides ties within each ctx-fit
@@ -8679,9 +11027,18 @@ async def openai_proxy(path: str, request: Request):
             # demo_host_policy already has with the scorer's own order. Do not
             # move this after the ctx_limit block: that would let host
             # preference override ctx-fit correctness instead of tiebreak it.
-            prefer, exclude = _agent_host_policy_lists(agent)
-            if prefer or exclude:
-                targets = agent_host_policy(targets, prefer, exclude)
+            #
+            # Not gated on there being more than one box: exclude_hosts is a
+            # promise, and a promise that held only while the model had a
+            # second home sent a key that excluded apu-box-1 to apu-box-1 for the
+            # one model only apu-box-1 serves. prefer_hosts is ordering only, so
+            # a list of one it leaves as it is.
+            targets, dropped = agent_policy_targets(agent, targets)
+            if dropped and not targets:
+                # Every box that serves the model is one this key excludes:
+                # say so, before anything is sent (not "no host serves it").
+                return _refuse_host_excluded(key, model, endpoint, stream, started,
+                                             served_model)
         if ctx_limit and len(targets) > 1:
             # A box that can hold the whole window this key was issued for
             # beats one that would force a disclosed reduction, and it beats it
@@ -8692,6 +11049,25 @@ async def openai_proxy(path: str, request: Request):
             # order -- see its docstring for why unknown no longer ties with
             # proven.
             targets = sorted(targets, key=lambda t: _ctx_rank(t, ctx_limit))
+        if targets and fallback is None:
+            # busy_fallbacks (the operator's own list of stand-ins, see
+            # busy_fallback_decide): when every box serving the model is full
+            # for this request's lane, a substitute that qualifies answers
+            # instead -- through the same disclosure pick_fallback's swaps
+            # get. Not asked of a request pick_fallback already swapped, and a
+            # no-op unless the setting names this model.
+            bf = await busy_fallback_decide(
+                key, agent, model, targets, prompt_est, gen_est,
+                no_fallback=_no_fallback_requested(
+                    request, payload if isinstance(payload, dict) else None),
+                ctx_limit=ctx_limit)
+            if bf["substitute"]:
+                served_model = bf["substitute"]
+                model_ladder = bf["_ladder"]
+                targets = bf["_targets"]
+                fallback = {"requested": model, "served": served_model,
+                            "reason": "busy"}
+                _note_busy_fallback(key, model, served_model, lane, targets)
         if not targets:
             # Nothing in the fleet answers to this id. Falling through to the
             # local upstream here is what made a typo'd model name look like a
@@ -8723,6 +11099,7 @@ async def openai_proxy(path: str, request: Request):
         origin=origin,
         stop=asyncio.Event(),
         key_id=int(key["id"]),
+        lane=lane,
     )
     resp = None
     peer_client: httpx.AsyncClient | None = None
@@ -8749,10 +11126,96 @@ async def openai_proxy(path: str, request: Request):
     # On an Ollama box the fleet's canonical id is answered to for a tag the
     # engine only knows by the tag; empty everywhere else.
     up_alias = await upstream_alias_pairs()
+    # Set when this box's own engine declined a model it may load only for a
+    # fleet key (local_fleet_key_cold_refusal): (why, seconds to wait).
+    local_refusal: tuple[str, float] | None = None
+    # The boxes that declined this request as background work (lane_yield),
+    # and the claim on this box's own engine while the request is on it.
+    yields = LaneYields()
+    serve_release: Callable[[], None] | None = None
+
+    async def reresolve() -> list[tuple[str, str]] | None:
+        """The candidate list again, for a request being held: what the first
+        resolution did, minus the refusals -- which the first pass already made
+        and which cannot change in the seconds a hold lasts."""
+        if not model:
+            return None
+        try:
+            fresh = await resolve_targets(
+                served_model, role="primary", prompt_tokens=prompt_est,
+                gen_tokens=gen_est, need_ctx=prompt_est + gen_est,
+                ladder=model_ladder)
+        except Exception:  # noqa: BLE001 -- routing is best-effort
+            return None
+        fresh = key_filter_targets(key, fresh)
+        # An excluded box that is now the only one left is dropped like any
+        # other (the list may come back empty, which keeps the walk it has).
+        fresh, _dropped = agent_policy_targets(agent, fresh)
+        if ctx_limit and len(fresh) > 1:
+            fresh = sorted(fresh, key=lambda t: _ctx_rank(t, ctx_limit))
+        return fresh or None
+
+    def settle_hold() -> None:
+        nonlocal untrack
+        if untrack:
+            untrack()
+            untrack = None
+
+    # Box -> the model it went a whole deadline without answering for, in THIS
+    # request. Filled only for a non-streamed request, and only read when the
+    # public setting stall_skip_same_host is on (see stall_skip_same_host_enabled).
+    stalled: dict[str, str] = {}
+    # The pairs passed over for that reason, and whether any request has been
+    # sent since the last one was. A skip is a bet that a later box will be
+    # asked; when every later box is refused before a request is sent (no
+    # key, context, lane yield, resident-only) the bet is lost and the first
+    # skipped pair is asked once, as the last pair is, with no deadline --
+    # so the setting can never leave a caller with fewer attempts than it has
+    # off.
+    skipped: list[tuple[str, str]] = []
+    skip_unanswered = False
+    seen_waited = 0.0
+
+    async def walk_with_skips():
+        async for item in walk_targets(targets, yields, job, reresolve, settle_hold):
+            yield item
+        if (skipped and skip_unanswered and resp is None
+                and not job.get("aborted") and not draining()):
+            cand0, fleet_id0 = skipped[0]
+            log.info("routing: %s asked for %s after all -- no other box was asked once it was passed over",
+                     cand0 or HOST_NAME, fleet_id0)
+            yield False, cand0, fleet_id0
+
     try:
-        for i, (cand, fleet_id) in enumerate(targets):
-            more = i < len(targets) - 1
+        async for more, cand, fleet_id in walk_with_skips():
             hname = cand or HOST_NAME
+            if yields.waited_s != seen_waited:
+                # A new round after a hold (walk_targets): the list was
+                # re-resolved and every box is asked afresh, as it is with the
+                # setting off.
+                seen_waited = yields.waited_s
+                stalled.clear()
+                skipped.clear()
+                skip_unanswered = False
+            if (more and stalled and stalled.get(hname) == _stall_model_key(fleet_id)
+                    and stall_skip_same_host_enabled()):
+                # This box already stalled this request for the same weights
+                # (an Ollama box is listed under its tag and its canonical id);
+                # asking again under the other id has never answered. The last
+                # candidate is never skipped.
+                skipped.append((cand, fleet_id))
+                skip_unanswered = True
+                tried.append((hname, " (skipped: stalled this request)"))
+                log.info("routing: %s skipped for %s -- it stalled this request for the same model",
+                         hname, fleet_id)
+                continue
+            if not cand:
+                why, wait = await local_resident_refusal(
+                    fleet_id, unreadable=body_unreadable)
+                if why:
+                    local_refusal = (why, wait)
+                    tried.append((hname, " (resident-only)"))
+                    continue
             # Attributed to the box we are asking from the moment we ask it,
             # not once it answers: waiting for a peer to load a model is
             # precisely when someone looks at this list, and "hubbox" would
@@ -8817,6 +11280,10 @@ async def openai_proxy(path: str, request: Request):
                 pk = await peer_inference_key(cand)
                 p = next((x for x in load_peers() if x["name"] == cand), None)
                 if not (pk and p):
+                    if stall_skip_same_host_enabled():
+                        # Only named with the setting on, so a hub with it off
+                        # words this 502 exactly as it did before.
+                        tried.append((hname, " (not configured)"))
                     continue
                 peer_client = httpx.AsyncClient(
                     base_url=p["url"].rstrip("/"),
@@ -8826,15 +11293,56 @@ async def openai_proxy(path: str, request: Request):
                 hdrs["authorization"] = "Bearer " + pk
                 hdrs.pop("Authorization", None)
                 hdrs["x-fleet-origin"] = HOST_NAME + "/" + str(job["id"])
+                if (_FLEET_KEY_ROUTING.get() and fallback is None
+                        and model_ladder is None and served_model not in fleet_roles()):
+                    # The peer's own guard (local_fleet_key_cold_refusal) lets
+                    # a fleet key's request load what only fleet keys may --
+                    # and only one that NAMED the model: never a substitute,
+                    # a role or a class ladder, where the hub chose it.
+                    hdrs[FLEET_KEY_HOP_HEADER] = "1"
+                # Always set on a peer hop, and only ever from this request's
+                # own lane (the client's copy was stripped above): the peer
+                # believes it only on this gateway's own key.
+                hdrs[LANE_HEADER] = lane or LANE_INTERACTIVE
 
             assert send_client is not None
+            fparams = forward_params(request)
+            if pinned or door_pins_model_field():
+                # The engine reads the model from the query string and from
+                # a body typed as anything but JSON, not only from the JSON
+                # body judged above (see hold_to_judged_body). The retry
+                # below goes out through the same hdrs and fparams.
+                fparams = hold_to_judged_body(hdrs, fparams, bool(send_body))
             req = send_client.build_request(
                 request.method, endpoint, headers=hdrs, content=send_body,
-                params=forward_params(request),
+                params=fparams,
             )
             if untrack:
                 untrack()
-            untrack = _track(hname)
+            serve_release = None
+            if not cand:
+                # This box's own engine is about to be asked. A background
+                # request that would take a slot reserved for interactive work
+                # is declined here (409 lane_yield, never counted as a failure);
+                # everything else is counted as work this box is serving, until
+                # the same untrack() the host count below is released by.
+                await swap_prepare(fleet_id, lane)      # no await between it and lane_admit
+                serve_release = lane_admit(fleet_id, lane, guard_task=True)
+                if serve_release is None:
+                    yields.note(peer=False)
+                    tried.append((hname, " (lane yield)"))
+                    untrack = None
+                    continue
+                # The handle preemption stops this request by, should an
+                # interactive one need its slot (preempt_for_interactive).
+                bind_claim_job(serve_release, job)
+            untrack = chain_release(_track(hname), serve_release)
+            if serve_release is not None:
+                # An interactive request that stopped a background job to take
+                # its slot asks the engine only once that job has let go of it.
+                await _race_abort(preempt_settle(serve_release), job)
+            note_resident_cold_route(cand, fleet_id)
+            skip_unanswered = False
             # How long to wait for the first byte before asking the next box
             # instead. Only when there IS a next box: with nobody else to
             # ask, waiting is still the best the caller can get. A
@@ -8845,12 +11353,25 @@ async def openai_proxy(path: str, request: Request):
             deadline = None
             if more:
                 tps_here = None
-                if not stream:
-                    try:
-                        tps_here = (await asyncio.to_thread(measured_tps, fleet_id)).get(hname)
-                    except Exception:  # noqa: BLE001 -- no history is a valid answer
-                        tps_here = None
-                deadline = _answer_deadline(prompt_est, gen_est, resident, stream, tps_here)
+                est_here = None
+                klass_here = host_class(hname)
+                try:
+                    tps_map = await asyncio.to_thread(measured_tps, fleet_id) if not stream else {}
+                    tps_here = tps_map.get(hname)
+                    if klass_here in SLOW_CLASSES:
+                        # The scorer's own estimate for THIS box (a CPU/iGPU
+                        # one): for a streamed request the first byte follows
+                        # the prompt alone, so the generation term is left out.
+                        if stream:
+                            tps_map = await asyncio.to_thread(measured_tps, fleet_id)
+                        pp_map = await asyncio.to_thread(measured_pp, fleet_id)
+                        est_here = _est_wall(cand, fleet_id, resident, tps_map, pp_map,
+                                             prompt_est, 0 if stream else gen_est)
+                except Exception:  # noqa: BLE001 -- no history is a valid answer
+                    tps_here = None
+                    est_here = None
+                deadline = _answer_deadline(prompt_est, gen_est, resident, stream, tps_here,
+                                            est_s=est_here, klass=klass_here)
             try:
                 # Raced, because the wait for the first byte is itself a place
                 # a request gets stuck: llama-swap loading a large model
@@ -8867,6 +11388,8 @@ async def openai_proxy(path: str, request: Request):
                                 "no first byte for " + fleet_id + " within "
                                 + str(int(deadline or 0)) + "s (stall #"
                                 + str(stall_streak(hname)) + ")")
+                if not stream:
+                    stalled[hname] = _stall_model_key(fleet_id)
                 await _quiet_close(peer_client)
                 peer_client = None
                 continue
@@ -8908,6 +11431,26 @@ async def openai_proxy(path: str, request: Request):
                 await _quiet_close(resp)
                 resp = None
                 continue
+            if cand and resp.status_code in (409, 503):
+                # A peer that declined this as background work (lane_yield, or
+                # lane_busy from a peer that is itself a hub) is BUSY, not
+                # broken: no cooldown, the next box is asked, and if every box
+                # declines the request is held and re-asked (walk_targets).
+                # Judged on the body alone: a hop between us (a proxy, an edge)
+                # may have dropped the Retry-After the peer set.
+                try:
+                    lane_body = await resp.aread()
+                except Exception:  # noqa: BLE001 -- a peek must never break failover
+                    lane_body = b""
+                if lane_soft_busy(resp.status_code, lane_body):
+                    yields.note(peer=True,
+                                retry_after=retry_after_seconds(resp.headers))
+                    tried.append((hname, " (lane yield)"))
+                    untrack()
+                    untrack = None
+                    await _quiet_close(resp, peer_client)
+                    resp, peer_client = None, None
+                    continue
             if resp.status_code in (400, 413, 422):
                 try:
                     err_body = await resp.aread()
@@ -8955,7 +11498,7 @@ async def openai_proxy(path: str, request: Request):
                         retry_hdrs["content-length"] = str(len(retry_body))
                         req2 = send_client.build_request(
                             request.method, endpoint, headers=retry_hdrs,
-                            content=retry_body, params=forward_params(request))
+                            content=retry_body, params=fparams)
                         try:
                             resp, cut = await _race_abort(
                                 send_client.send(req2, stream=True), job)
@@ -9033,9 +11576,26 @@ async def openai_proxy(path: str, request: Request):
         _job_close(job)
         await _quiet_close(resp, peer_client)
         record_usage(key, model, endpoint, stream,
-                     503 if job.get("drained") else 499, None, None,
-                     int((time.time() - started) * 1000))
+                     stopped_status(job), None, None,
+                     int((time.time() - started) * 1000), note=stopped_note(job))
         return _stopped_response(job)
+
+    if resp is None and yields.any:
+        # Nothing took it, and at least one box would have -- but not as
+        # background work right now. That is "busy", never a 502 (nothing broke)
+        # and never a cooldown. A box whose only refusal is its own answers the
+        # 409 itself (the wire contract between a hub and the box that serves);
+        # a gateway that asked peers and was refused by them has already held
+        # the request as long as lane_queue_wait_s allows, and says 503.
+        if untrack:
+            untrack()
+        _job_close(job)
+        busy = yields.peer_total > 0
+        record_usage(key, model, endpoint, stream, 503 if busy else 409, None, None,
+                     int((time.time() - started) * 1000))
+        wait = yields.retry_after or None
+        return lane_busy_response(wait) if busy else lane_yield_response(
+            served_model, wait)
 
     if resp is None and ctx_reject is not None and not upstream_failed:
         # Every candidate that could have taken this request has a context
@@ -9051,6 +11611,17 @@ async def openai_proxy(path: str, request: Request):
             else {"error": {"message": str(ctx_reject.detail),
                             "type": "context_limit"}},
             status_code=413)
+
+    if resp is None and local_refusal is not None and not upstream_failed:
+        # This box's own engine was the answer and it may not load the model
+        # for this caller (or not yet again): a 409 that says why, never a 502
+        # that would make the hub cool the box down for everyone.
+        if untrack:
+            untrack()
+        _job_close(job)
+        record_usage(key, model, endpoint, stream, 409, None, None,
+                     int((time.time() - started) * 1000))
+        return _resident_only_refusal(*local_refusal)
 
     if resp is None:
         if untrack:
@@ -9101,6 +11672,7 @@ async def openai_proxy(path: str, request: Request):
 
     if not stream:
         raw_out = b""
+        cut = False
         try:
             raw_out, cut = await _race_abort(resp.aread(), job)
             if cut:
@@ -9109,15 +11681,16 @@ async def openai_proxy(path: str, request: Request):
             untrack()
             await _quiet_close(resp, peer_client)
             _job_close(job)
-        if job["aborted"]:
+        if job["aborted"] and not finished_before_preempt(job, cut):
             # 499, the nginx spelling of "the client went away" -- except here
             # the client is us, on the operator's behalf. Metered like any
             # other outcome: an aborted runaway still cost the box the tokens
             # it had already produced. A drain is the other way round: nobody
             # asked for this one to stop, so it meters as the 503 it is.
             record_usage(key, model, endpoint, False,
-                         503 if job.get("drained") else 499, None, None,
-                         int((time.time() - started) * 1000), host=served_by)
+                         stopped_status(job), None, None,
+                         int((time.time() - started) * 1000), host=served_by,
+                         note=stopped_note(job))
             return _stopped_response(job)
         usage = None
         out_body = raw_out
@@ -9167,6 +11740,8 @@ async def openai_proxy(path: str, request: Request):
         # far; it never touches what is yielded to the client.
         usage_tail = b""
         status_out = resp.status_code
+        peer_preempted = False      # a peer's framed lane_preempted passed through
+        preempt_cut = False         # this box's own stream cut for interactive work
         if pub_notice and resp.status_code < 400:
             # id/model are made up here -- the upstream's own first chunk has
             # not arrived yet -- but the shape is a real SSE chat chunk (role
@@ -9223,6 +11798,16 @@ async def openai_proxy(path: str, request: Request):
                                          "code": "gateway_restarting"}}
                         yield ("data: " + json.dumps(err) + "\n\n").encode()
                         yield b"data: [DONE]\n\n"
+                    elif job.get("preempted"):
+                        # Stopped to make room for interactive work: a
+                        # retryable lane_preempted, framed the same way and
+                        # for the same reason as a drain (the wire contract
+                        # between a box and whoever asked it).
+                        status_out = 503
+                        preempt_cut = True
+                        yield ("data: " + json.dumps(lane_preempted_body())
+                               + "\n\n").encode()
+                        yield b"data: [DONE]\n\n"
                     break
                 if ttft is None:
                     ttft = int((time.time() - started) * 1000)
@@ -9254,19 +11839,32 @@ async def openai_proxy(path: str, request: Request):
                                 continue
                             if isinstance(obj, dict) and obj.get("usage"):
                                 usage = _normalise_usage(obj["usage"])
+                if status_out < 400 and b'"code": "lane_preempted"' in chunk:
+                    # The box serving this stream stopped it for interactive
+                    # work and said so in a framed error (see its relay); it
+                    # reaches the caller untouched, and is metered for what it
+                    # is. The exact bytes, quotes included, cannot occur
+                    # inside generated text: JSON escapes a quote in a string.
+                    status_out = 503
+                    peer_preempted = True
                 yield chunk
         finally:
             untrack()
             await _quiet_close(resp, peer_client)
             _job_close(job)
             record_usage(key, model, endpoint, True,
-                         # A drain already set status_out to 503; only the
-                         # operator's abort is a 499.
-                         499 if (job["aborted"] and not job.get("drained"))
+                         # A drain or a preemption already set status_out to
+                         # 503; only the operator's abort is a 499.
+                         499 if (job["aborted"] and not job.get("drained")
+                                 and not job.get("preempted"))
                          else status_out,
                          usage, ttft,
                          int((time.time() - started) * 1000), host=served_by,
-                         fallback_from=(fallback["requested"] if fallback else ""))
+                         fallback_from=(fallback["requested"] if fallback else ""),
+                         # Only a stream that was really cut: one that had
+                         # already finished when the stop landed is a plain 200.
+                         note=(LANE_PREEMPTED_TYPE
+                               if (preempt_cut or peer_preempted) else ""))
             if fallback:
                 _note_fallback(int(key["id"]), fallback["requested"], fallback["served"])
 
@@ -9295,9 +11893,35 @@ def _ttfb_deadline(prompt_tokens: int, resident: bool) -> float:
 GEN_RATE_FLOOR = 3.0
 ANSWER_DEADLINE_MAX = 900.0
 
+# A box the fleet KNOWS is slow (2026-10-25). The two formulas above assume a
+# GPU: 150 prompt tokens a second and a 3 tok/s decode floor, capped at 15
+# minutes. the downstream app's letter writer, Hemmingway-1 (a dense 27B), is also
+# served by the always-on CPU/iGPU boxes -- server-1's 680M, cpu-box-1's and
+# blackbox's CPUs -- whenever gpu-desktop-1 and gpu-laptop-3 are away, and there ONE call
+# reads an 11k-token prompt for 5-15 minutes and decodes at 2-4 tok/s. On
+# 2026-10-22..24 every such call was cut off by this deadline with the box
+# still writing (gpu-laptop-2: "no first byte within 550 s", then 1800 s of
+# cooldown each time), so the next box started the same letter from scratch
+# and the caller's own deadline ran out before any of them finished.
+#
+# The estimate the scorer already computes for each candidate (_est_wall:
+# class stand-ins or measured rates, the cold load, the prompt, the
+# generation) is the honest number, so when the proxy has it the deadline is
+# at least SLOW_EST_FACTOR times that plus a margin -- for the `small` and
+# `fallback` classes only, with the cap raised to an hour there. A GPU-class
+# box (and a peer the spec sheet has not classed) keeps the formulas above
+# byte for byte: its estimate is small, a stuck load there should still be
+# caught in 15 minutes, and a wrong estimate must not be able to hold a fast
+# box's caller for an hour. No estimate: the formulas above, unchanged.
+SLOW_EST_FACTOR = 2.5
+SLOW_EST_MARGIN = 120.0
+ANSWER_DEADLINE_MAX_SLOW = 3600.0
+SLOW_CLASSES = frozenset({"small", "fallback"})
+
 
 def _answer_deadline(prompt_tokens: int, gen_tokens: int, resident: bool,
-                     stream: bool, tps: float | None = None) -> float:
+                     stream: bool, tps: float | None = None, *,
+                     est_s: float | None = None, klass: str | None = None) -> float:
     """The failover deadline for one attempt at one box.
 
     For a STREAMED request that is the first byte: the box has read the
@@ -9317,7 +11941,18 @@ def _answer_deadline(prompt_tokens: int, gen_tokens: int, resident: bool,
     if not stream:
         rate = max(GEN_RATE_FLOOR, float(tps or 0.0) * 0.5)
         d += max(0, gen_tokens) / rate
-    return min(ANSWER_DEADLINE_MAX, d)
+    cap = ANSWER_DEADLINE_MAX
+    try:
+        est = float(est_s or 0.0)
+    except (TypeError, ValueError):
+        est = 0.0
+    if est > 0 and klass in SLOW_CLASSES:
+        # The box's own estimate, with room for it to be optimistic: it never
+        # SHORTENS the deadline, so a slow box that happens to be quick keeps
+        # the formula above.
+        d = max(d, est * SLOW_EST_FACTOR + SLOW_EST_MARGIN)
+        cap = ANSWER_DEADLINE_MAX_SLOW
+    return min(cap, d)
 
 
 # Vocabulary a llama.cpp server (>= b4700) or an older one's plain-text 4xx
@@ -9497,11 +12132,13 @@ DRAIN_RETRY_AFTER = "10"
 
 def _stopped_response(job: dict) -> JSONResponse:
     """The body for a non-streaming request that was stopped, whichever lever
-    stopped it. A drain is a 503 the caller should retry; the dashboard's stop
-    button is a 499 it should not."""
+    stopped it. A drain and a preemption are 503s the caller should retry; the
+    dashboard's stop button is a 499 it should not."""
     if job.get("drained"):
         return JSONResponse(DRAINED_BODY, status_code=503,
                             headers={"retry-after": DRAIN_RETRY_AFTER})
+    if job.get("preempted"):
+        return lane_preempted_response()
     return JSONResponse(ABORTED_BODY, status_code=499)
 
 
@@ -9562,6 +12199,8 @@ def _native_listing_for(key: dict, raw_out: bytes) -> bytes | None:
 async def native_proxy(path: str, request: Request):
     key = require_api_key(request)
     assert client is not None
+    lane = request_lane(request, key)
+    _REQUEST_LANE.set(lane)
     endpoint = "/api/" + path
     started = time.time()
     metered = path.split("/")[0] in METERED_NATIVE
@@ -9618,9 +12257,11 @@ async def native_proxy(path: str, request: Request):
     stream = True  # ollama streams by default
     payload: dict | None = None  # bound even when raw is empty or not JSON,
                                   # for the context-retry check below
+    ctx_floor = 0                 # the window the model's manifest pins, if known
+    caller_ctx = 0                # the caller's own (smaller) num_ctx the floor lifted
     if raw:
         try:
-            payload = json.loads(raw)
+            payload = loads_request_body(raw)
             if isinstance(payload, dict):
                 stream = bool(payload.get("stream", True))
                 agent = get_agent(int(key["id"]))
@@ -9631,7 +12272,7 @@ async def native_proxy(path: str, request: Request):
                     payload = apply_agent(agent, payload)
                     body = json.dumps(payload).encode()
                 model = str(payload.get("model", ""))
-                if pin_model_field(key, payload):
+                if pin_model_field(key, payload, door_pins_model_field()):
                     body = json.dumps(payload).encode()
                 # Native Ollama shape, same rule as /v1: the fleet's canonical
                 # id goes to the engine as the tag it knows.
@@ -9639,6 +12280,19 @@ async def native_proxy(path: str, request: Request):
                 if tag:
                     payload["model"] = tag
                     body = json.dumps(payload).encode()
+                if path.split("/")[0] in NATIVE_CTX_FLOOR_VERBS:
+                    # Every caller of a model gets the window its manifest
+                    # pins, or more -- never a smaller one that would make the
+                    # runner restart (raise_native_num_ctx).
+                    if UPSTREAM_MODELS:
+                        await upstream_model_ctx()      # starts the first read
+                    before = json.dumps(payload.get("options"), sort_keys=True)
+                    asked_ctx = _native_num_ctx(payload)
+                    ctx_floor = raise_native_num_ctx(
+                        payload, str(payload.get("model") or ""))
+                    if json.dumps(payload.get("options"), sort_keys=True) != before:
+                        body = json.dumps(payload).encode()
+                        caller_ctx = asked_ctx      # lifted: remember what it asked for
         except (json.JSONDecodeError, UnicodeDecodeError):
             pass
 
@@ -9666,29 +12320,62 @@ async def native_proxy(path: str, request: Request):
         if not permitted:
             return _refuse_model(key, model, endpoint, stream, started, why,
                                  metered=metered)
+    if verb in METERED_NATIVE:
+        # The native API always runs on this box's own engine, so a resident-
+        # only box applies its own fleet-key rule here too (see
+        # local_fleet_key_cold_refusal). A no-op on every other box.
+        _FLEET_KEY_ROUTING.set(public_key_for(int(key["id"])) is not None
+                               or hub_vouches_fleet_key(request, key))
+        why_cold, wait = await local_resident_refusal(
+            model, unreadable=bool(raw) and not model and request.method == "POST")
+        if why_cold:
+            if metered:
+                record_usage(key, model, endpoint, stream, 409, None, None,
+                             int((time.time() - started) * 1000))
+            return _resident_only_refusal(why_cold, wait)
 
     hop = {"host", "content-length", "connection", "authorization",
-           "x-api-key", "cf-access-jwt-assertion", "cookie", "x-fleet-origin"}
+           "x-api-key", "cf-access-jwt-assertion", "cookie", "x-fleet-origin",
+           FLEET_KEY_HOP_HEADER, LANE_HEADER}
     origin = request.headers.get("x-fleet-origin", "")
     fwd = {k: v for k, v in request.headers.items() if k.lower() not in hop}
     if body:
         fwd["content-length"] = str(len(body))
 
+    fparams = forward_params(request)
+    if door_pins_model_field():
+        fparams = hold_to_judged_body(fwd, fparams, bool(body))
     req = client.build_request(request.method, endpoint, headers=fwd,
-                               content=body, params=forward_params(request))
+                               content=body, params=fparams)
+    # The reserve rule, for the one engine call this proxy makes: a background
+    # request that would take a slot kept for interactive work is declined
+    # before anything is opened or counted (lane_admit).
+    serve_release = None
+    if verb in METERED_NATIVE:
+        serve_release = lane_admit(model, lane, guard_task=True)
+        if serve_release is None:
+            if metered:
+                record_usage(key, model, endpoint, stream, 409, None, None,
+                             int((time.time() - started) * 1000))
+            return lane_yield_response(model)
     # The native API is never fleet-routed, so this box is always the one doing
     # the work -- but a long /api/generate runs away exactly like a /v1 one,
     # and it can stall waiting for the first byte just the same.
     job = _job_open("inference", what=model or path, origin=origin,
-                    stop=asyncio.Event(),
+                    stop=asyncio.Event(), lane=lane,
                     detail=endpoint + (" · stream" if stream else "")
                     + (" · " + str(key.get("name")) if key.get("name") else ""))
+    bind_claim_job(serve_release, job)      # what preemption stops it by
     # Counted against this box from the moment it is asked, exactly like
     # every fleet-routed kind -- without this, a native call in flight was
     # invisible to _inflight[HOST_NAME], so a concurrent /v1 or fleet_chat
     # request could rank this host as idle while it was actually busy here.
-    untrack = _track(HOST_NAME)
+    untrack = chain_release(_track(HOST_NAME), serve_release)
     try:
+        if serve_release is not None:
+            # See preempt_settle: not before a job stopped for this request has
+            # let go of its slot.
+            await _race_abort(preempt_settle(serve_release), job)
         resp, cut = await _race_abort(client.send(req, stream=True), job)
     except httpx.HTTPError:
         # Anything httpx raises trying to reach or read from this box --
@@ -9712,8 +12399,12 @@ async def native_proxy(path: str, request: Request):
         untrack()
         _job_close(job)
         if metered:
-            record_usage(key, model, endpoint, stream, 499, None, None,
-                         int((time.time() - started) * 1000))
+            record_usage(key, model, endpoint, stream,
+                         503 if job.get("preempted") else 499, None, None,
+                         int((time.time() - started) * 1000),
+                         note=LANE_PREEMPTED_TYPE if job.get("preempted") else "")
+        if job.get("preempted"):
+            return lane_preempted_response()
         return JSONResponse(ABORTED_BODY, status_code=499)
 
     drop = {"content-length", "transfer-encoding", "connection", "content-encoding"}
@@ -9721,6 +12412,7 @@ async def native_proxy(path: str, request: Request):
 
     if not stream or request.method != "POST":
         raw_out = b""
+        cut = False
         try:
             raw_out, cut = await _race_abort(resp.aread(), job)
             if cut:
@@ -9729,10 +12421,14 @@ async def native_proxy(path: str, request: Request):
             untrack()
             await _quiet_close(resp)
             _job_close(job)
-        if job["aborted"]:
+        if job["aborted"] and not finished_before_preempt(job, cut):
             if metered:
-                record_usage(key, model, endpoint, False, 499, None, None,
-                             int((time.time() - started) * 1000))
+                record_usage(key, model, endpoint, False,
+                             503 if job.get("preempted") else 499, None, None,
+                             int((time.time() - started) * 1000),
+                             note=LANE_PREEMPTED_TYPE if job.get("preempted") else "")
+            if job.get("preempted"):
+                return lane_preempted_response()
             return JSONResponse(ABORTED_BODY, status_code=499)
         status = resp.status_code
         # Ollama takes its context window per request (`options.num_ctx`),
@@ -9753,7 +12449,16 @@ async def native_proxy(path: str, request: Request):
                 asked = 0
             overfit = asked and any(
                 s in raw_out.decode("utf-8", "ignore").lower() for s in _MEM_SIGNS)
-            smaller = halve_ctx(asked) if overfit else 0
+            # Never below the manifest's window: a retry there would be the
+            # very restart the floor exists to prevent.
+            smaller = (halve_ctx(asked, floor=max(_CTX_RETRY_FLOOR, ctx_floor))
+                       if overfit else 0)
+            if overfit and not smaller and 0 < caller_ctx < asked:
+                # The floor lifted the caller's own, smaller window and the
+                # manifest's did not fit (another model holds the memory): the
+                # caller stated the one it said fits, so it gets that one rather
+                # than the engine's error. One runner restart, but an answer.
+                smaller = caller_ctx
             if smaller:
                 retry_payload = dict(payload, options=dict(opts, num_ctx=smaller))
                 retry_body = json.dumps(retry_payload).encode()
@@ -9761,7 +12466,7 @@ async def native_proxy(path: str, request: Request):
                 retry_fwd["content-length"] = str(len(retry_body))
                 retry_req = client.build_request(
                     request.method, endpoint, headers=retry_fwd,
-                    content=retry_body, params=forward_params(request))
+                    content=retry_body, params=fparams)
                 try:
                     resp2 = await client.send(retry_req)
                     raw_out, status = resp2.content, resp2.status_code
@@ -9794,6 +12499,7 @@ async def native_proxy(path: str, request: Request):
     async def relay():
         ttft: int | None = None
         usage: dict | None = None
+        preempt_cut = False         # cut for interactive work (not finished first)
         chunks = resp.aiter_bytes()
         try:
             while True:
@@ -9802,6 +12508,11 @@ async def native_proxy(path: str, request: Request):
                 except StopAsyncIteration:
                     break
                 if cut:
+                    if job.get("preempted"):
+                        # One NDJSON line, the same error body the /v1 proxy
+                        # frames (the native stream has no [DONE]).
+                        preempt_cut = True
+                        yield (json.dumps(lane_preempted_body()) + "\n").encode()
                     break
                 if ttft is None:
                     ttft = int((time.time() - started) * 1000)
@@ -9824,8 +12535,11 @@ async def native_proxy(path: str, request: Request):
             _job_close(job)
             if metered:
                 record_usage(key, model, endpoint, True,
-                             499 if job["aborted"] else resp.status_code,
-                             usage, ttft, int((time.time() - started) * 1000))
+                             503 if preempt_cut
+                             else (499 if job["aborted"] and not job.get("preempted")
+                                   else resp.status_code),
+                             usage, ttft, int((time.time() - started) * 1000),
+                             note=LANE_PREEMPTED_TYPE if preempt_cut else "")
 
     return StreamingResponse(
         relay(), status_code=resp.status_code, headers=out_headers,
@@ -9862,21 +12576,78 @@ async def _post_chat(cand: str, payload: bytes,
     Non-streaming by construction: the callers are batch workers and the team
     loop, both of which need the whole body anyway. No read timeout by
     default -- a cold model load plus a long completion can take minutes;
-    the caller sets one only while it still has another box to try."""
+    the caller sets one only while it still has another box to try.
+
+    The request goes out in the lane of the task making it (_REQUEST_LANE): a
+    peer is told so, and this box's own engine is asked only if that lane may
+    take a slot here (lane_admit; a 409 lane_yield response otherwise, shaped
+    like the peer's). The model it is counted against is the one the payload
+    names."""
     tmo = httpx.Timeout(connect=10.0, read=read_timeout, write=None, pool=None)
+    lane = _REQUEST_LANE.get() or LANE_INTERACTIVE
+    # Only a lane an authenticated key vouched for stops anything: a task with
+    # none set (a warm-up, a loop of the gateway's own) is served as
+    # interactive work always was, but takes a slot only if one is free.
+    may_preempt = bool(_REQUEST_LANE.get()) and not _NO_PREEMPT.get()
     if not cand:
+        try:
+            mid = str((json.loads(payload) or {}).get("model") or "")
+        except (ValueError, TypeError, AttributeError):
+            mid = ""
+        if fleet_key_cold_policy(HOST_NAME) or resident_only_strict(HOST_NAME):
+            # A resident-only box's own rule (local_resident_refusal), for the
+            # batch, team and warm-up paths that reach its engine here.
+            why, wait = await local_resident_refusal(mid)
+            if why:
+                return httpx.Response(
+                    409, json={"error": {"message": why, "type": "resident_only"}},
+                    headers={"Retry-After": str(int(wait) + 1)} if wait > 0 else None)
+        await swap_prepare(mid, lane, may_preempt)    # no await between it and lane_admit
+        release = lane_admit(mid, lane, may_preempt=may_preempt)
+        if release is None:
+            return httpx.Response(
+                409, json={"error": {"message": lane_yield_message(mid),
+                                     "type": LANE_YIELD_TYPE, "code": LANE_YIELD_TYPE}},
+                headers={"Retry-After": str(lane_retry_after_s())})
         assert client is not None
-        return await client.post("/v1/chat/completions", content=payload,
-                                 headers={"Content-Type": "application/json"},
-                                 timeout=tmo)
+        # A background item has a handle too -- a bare record, not listed as
+        # active work -- so an interactive request that needs its slot can stop
+        # it (preempt_for_interactive); the caller (a batch worker, a team
+        # round) gets the same retryable lane_preempted a /v1 caller does and
+        # puts the item back. Interactive work is never stopped, so it needs none.
+        handle: dict | None = None
+        if lane == LANE_BACKGROUND:
+            handle = {"id": "item:" + mid, "kind": "inference", "started": time.time(),
+                      "aborted": False, "stop": asyncio.Event(), "lane": lane,
+                      "what": mid}
+            bind_claim_job(release, handle)
+        try:
+            await preempt_settle(release)
+            if handle is None:
+                return await client.post(
+                    "/v1/chat/completions", content=payload,
+                    headers={"Content-Type": "application/json"}, timeout=tmo)
+            r, cut = await _race_abort(
+                client.post("/v1/chat/completions", content=payload,
+                            headers={"Content-Type": "application/json"}, timeout=tmo),
+                handle)
+            if cut:
+                return httpx.Response(
+                    503, json=lane_preempted_body(),
+                    headers={"Retry-After": str(lane_retry_after_s())})
+            return r
+        finally:
+            release()
     pk = await peer_inference_key(cand)
     p = next((x for x in load_peers() if x["name"] == cand), None)
     if not (pk and p):
         raise httpx.ConnectError("no admin token or url for peer " + cand)
+    headers = {"Authorization": "Bearer " + pk, "Content-Type": "application/json",
+               LANE_HEADER: lane}
+    if _FLEET_KEY_ROUTING.get():
+        headers[FLEET_KEY_HOP_HEADER] = "1"    # see local_fleet_key_cold_refusal
     async with httpx.AsyncClient(base_url=p["url"].rstrip("/"), timeout=tmo) as c:
-        return await c.post("/v1/chat/completions", content=payload,
-                            headers={"Authorization": "Bearer " + pk,
-                                     "Content-Type": "application/json"})
+        return await c.post("/v1/chat/completions", content=payload, headers=headers)
 
 
 def _worker_node_gate(cap: int | None,
@@ -9991,6 +12762,11 @@ async def fleet_chat(key: dict, body: dict, endpoint: str,
     ctx_reject: HTTPException | None = None
     upstream_failed = False
     gate_refused = False
+    # A box that declined this as background work (lane_yield): busy, not
+    # broken. No cooldown; the next box is tried, and if none takes it the
+    # caller is told 503 lane_busy. Unlike the /v1 proxy this does not hold the
+    # request -- a team's round has no client to hold it for.
+    lane_declined = False
     for i, (cand, fleet_id) in enumerate(targets):
         hname = cand or HOST_NAME
         send, granted = body, 0
@@ -10018,6 +12794,7 @@ async def fleet_chat(key: dict, body: dict, endpoint: str,
         more = any(host_gate is None or host_gate(h or HOST_NAME, False)
                    for h, _fid in targets[i + 1:])
         untrack = _track(hname)
+        note_resident_cold_route(cand, fleet_id)
         payload = json.dumps({**send, "model": fleet_id}).encode()
         # Non-streaming, so the whole answer is one read: the deadline has
         # to cover generation too, at a pessimistic rate. Only while another
@@ -10052,6 +12829,10 @@ async def fleet_chat(key: dict, body: dict, endpoint: str,
         except Exception as exc:  # noqa: BLE001
             untrack()
             return 502, {"error": {"message": str(exc)[:300], "type": "upstream"}}, hname, granted
+        if lane_soft_busy(r.status_code, r.content):
+            untrack()
+            lane_declined = True
+            continue
         # _post_chat is non-streaming: r.content is already the full body, no
         # extra read needed to inspect it for a context-overflow shape.
         if r.status_code in (400, 413, 422):
@@ -10126,6 +12907,10 @@ async def fleet_chat(key: dict, body: dict, endpoint: str,
                      out.get("usage") if isinstance(out, dict) else None,
                      None, int((time.time() - started) * 1000), host=hname)
         return r.status_code, out if isinstance(out, dict) else {}, hname, granted
+    if lane_declined and not upstream_failed and last_err is None:
+        record_usage(key, model, endpoint, False, 503, None, None,
+                     int((time.time() - started) * 1000))
+        return 503, lane_busy_body(), "", 0
     if gate_refused and ctx_reject is None and not upstream_failed and last_err is None:
         # Every box that holds the model was off limits: not a fleet fault, so
         # not a 502. The task gets this as its own result and the round goes on.
@@ -10246,7 +13031,7 @@ async def _batch_targets(models: list[str], no_fallback: bool = False,
             row = _catalogue_row_for(m)
             fids = _row_fleet_ids(row) if row is not None else [m]
             pool = [(c, fid) for fid in fids
-                   for c in _routes_cache["cands"].get(fid, [])]
+                   for c in _route_cands().get(fid, [])]
         if key is not None:
             # The model list was checked by name up front; a name that fans
             # out to ids or boxes the list does not reach loses those here.
@@ -10269,8 +13054,9 @@ async def _batch_targets(models: list[str], no_fallback: bool = False,
                 # THIS batch's workers, so a fresh batch never piles its
                 # whole worker count onto a box a concurrent caller is also
                 # using.
-                "workers": max(1, min(8, int(cap.get((cand, mid), 1))
-                                      - _inflight.get(hname, 0))),
+                "workers": max(1, min(8, lane_threshold(
+                    hname, cap.get((cand, mid), 1), LANE_BACKGROUND)
+                    - _host_inflight(hname))),
                 "tps": (await tps_for(mid)).get(hname) or _spec_speed(hname),
             })
     return targets
@@ -10295,6 +13081,19 @@ async def _batch_run(bid: int, models: list[str], key: dict,
                      counts: dict | None = None,
                      no_fallback: bool = False) -> None:
     """The dispatcher: one shared queue, N workers per serving host."""
+    # Decided from the submitting key itself, not inherited, so a batch resumed
+    # at boot (no request context) routes exactly as it did when submitted:
+    # only a fleet key's batch may reach fleet_key_cold_ok_models.
+    try:
+        _FLEET_KEY_ROUTING.set(public_key_for(int(key.get("id"))) is not None)
+    except (TypeError, ValueError):
+        _FLEET_KEY_ROUTING.set(False)
+    # Batch work is background work, whatever key submitted it: it is the one
+    # thing that is never waiting on an answer, and it must not hold a slot an
+    # agent is waiting for. Set here for the same reason as the line above (a
+    # batch resumed at boot has no request context), and inherited by every
+    # worker task gathered below.
+    _REQUEST_LANE.set(LANE_BACKGROUND)
     in_path, out_path = _batch_paths(bid)
     state = _batch_live[bid] = {
         "done": (counts or {}).get("done", 0),
@@ -10386,6 +13185,7 @@ async def _batch_run(bid: int, models: list[str], key: dict,
             body["model"] = tgt["model"]
             body["stream"] = False
             untrack = _track(hname)
+            note_resident_cold_route(cand, tgt["model"])
             t0 = time.time()
             resident = tgt["model"] in _routes_cache.get("running", {}).get(hname, set())
             try:
@@ -10456,6 +13256,18 @@ async def _batch_run(bid: int, models: list[str], key: dict,
                             rbody = {"error": {"message": r2.text[:500]}}
                         kind = "ok"
             untrack()
+            if lane_soft_busy(status, raw):
+                # This box is serving interactive work and kept the slot back
+                # from a batch: the item goes back on the queue, uncounted (it
+                # is not an attempt), and this worker waits out the box's own
+                # Retry-After before asking again. No cooldown -- that would
+                # also close the box to the agents the reserve exists for. The
+                # batch is a durable queue: it waits, and a cancel still ends it.
+                await queue.put((idx, req))
+                await asyncio.sleep(max(1.0, min(
+                    retry_after_seconds(getattr(r, "headers", {})) or lane_retry_after_s(),
+                    30.0)))
+                continue
             ms = int((time.time() - t0) * 1000)
             if status >= 500 or kind in ("busy", "ctx_too_long"):
                 # A box that cannot serve this item -- whether it broke, is
@@ -11140,6 +13952,7 @@ async def team_orchestrate(key: dict, team: dict, payload: dict,
         detail="/v1/chat/completions · team"
         + (" · " + str(key.get("name")) if key.get("name") else ""),
         stop=asyncio.Event(),
+        lane=_REQUEST_LANE.get() or LANE_INTERACTIVE,
     )
     watcher = _watch_disconnect(request, job) if request is not None else None
     try:
@@ -11407,7 +14220,8 @@ PUBLIC_MODELS_SEED: list[dict] = [
      "description": "Gemma 4 'effective 4B' -- small, quick, image input included. Good for sub-tasks and anything that has to run on-device."},
     {"public_id": "qwen3.8-27b", "family": "Qwen", "name": "Qwen 3.8 27B", "vendor": "Alibaba Qwen",
      "arch": "dense", "params_b": 27, "active_b": 27,
-     "fleet_ids": ["qwen3.8-27b"], "allow_primary": 1, "allow_worker": 0,
+     "fleet_ids": ["qwen3.8-27b", "qwen3.8-27b:latest", "hf.co/ggml-org/Qwen3.8-27B-GGUF:Q4_K_M"],
+     "allow_primary": 1, "allow_worker": 0,
      "ctx_max": 262144, "ctx_default": 32768, "sort": 50,
      "description": "Qwen's August 2026 dense flagship, and the one you can actually host: 262k trained context, image and video in, Apache 2.0. The fleet's strongest prose and reasoning model -- and its most verbose."},
     {"public_id": "qwen3.8-flash-next", "family": "Qwen", "name": "Qwen 3.8 Flash-Next", "vendor": "Alibaba Qwen",
@@ -11984,6 +14798,51 @@ DEFAULT_PUBLIC_SETTINGS: dict[str, Any] = {
     # up, but the request after that can. Contrast COOLDOWN_UPSTREAM_5XX
     # (45s), which is for a box that actually failed.
     "busy_cooldown_seconds": 5,
+    # ---- priority lanes (agents.lane; spec lane_reserve_slots) ----
+    # The lane a Fleet Pass / public key runs in when its own agent row names
+    # none: '' (interactive, today's behaviour) or 'background', which makes
+    # every employer-facing key yield the reserved slots of a box that keeps
+    # some (apu-box-1) to the personal agents.
+    "fleet_key_lane": "",
+    # Key-name prefixes whose keys run in the background lane when their own
+    # agent row names none -- the net under a key rotation: downstream-app mints a
+    # NEW key and PUTs its profile without a lane, which would otherwise make
+    # the rotated key interactive. ["careerops:"] on a hub and on apu-box-1.
+    "background_key_prefixes": [],
+    # Retry-After on a lane_yield (409, from the box) and a lane_busy (503,
+    # from the hub), in seconds.
+    "lane_retry_after_s": 15,
+    # How long the hub holds a background request that every box declined,
+    # re-asking every few seconds, before it answers 503 lane_busy. 0 = answer
+    # at once. A client that hangs up, or a restart, ends the hold early. 90,
+    # not more: the public API is served through cloudflared, whose edge answers
+    # 524 after about 100 s of silence, so a longer hold would reach an
+    # employer's client as an error page instead of the 503 lane_busy it is
+    # owed. (The operator may raise it for tailnet-only callers.)
+    "lane_queue_wait_s": 90,
+    # May interactive work stop a background job to take its decode slot? On a
+    # box that keeps a lane reserve (apu-box-1), when an interactive request
+    # arrives for a model whose slots are all in flight and one of them is
+    # background work, the youngest such job is aborted with a retryable
+    # lane_preempted. Off = interactive work waits its turn like any other.
+    "lane_preempt": True,
+    # The same, for a model that has to be SWAPPED IN: on a llama-swap box
+    # whose models share one exclusive group, an interactive request for a
+    # model that is not loaded makes llama-swap wait for the requests in
+    # flight on the loaded one before it swaps -- minutes behind a background
+    # generation. With this on (and lane_preempt on), when EVERY job in flight
+    # on the model(s) that must leave is background, they are all stopped
+    # (lane_preempted) so the swap can start; one interactive job there and
+    # nothing is stopped. Never on an Ollama box. Off = wait, as before. The
+    # box must also opt in (spec lane_preempt_swap: true, specs.json): as
+    # shipped no box does, so a deploy changes nothing there.
+    "lane_preempt_swap": True,
+    # {"<model id>": ["<substitute id>", ...]}: when substitute_when_busy is on
+    # and EVERY box that serves the model is full for the request's lane, the
+    # first substitute that the key may use, that has a free box and whose
+    # context holds the prompt answers instead -- disclosed like any other
+    # fallback (X-Fleet-Fallback). Empty = never substitute on these grounds.
+    "busy_fallbacks": {},
     # How much slower a FREE box may be than the fastest SATURATED one before
     # the scorer demotes it behind that saturated box anyway -- a free but
     # wildly slow box (a cold reserve laptop) is not actually the better
@@ -11992,6 +14851,15 @@ DEFAULT_PUBLIC_SETTINGS: dict[str, Any] = {
     # ctx_ceiling's own "0 = no policy" idiom in this file), not a fallback
     # to the default -- see _overflow_max_slowdown().
     "overflow_max_slowdown": 2.0,
+    # Inside ONE non-streamed /v1 request: once a box has gone a whole deadline
+    # without an answer, do not ask that same box again for the same model
+    # under another of its ids (an Ollama box advertises both its tag and the
+    # canonical id, so it is listed twice). Over seven days that second ask
+    # rescued none of 36 requests and cost each caller about 540 s. The last
+    # candidate is never skipped; streamed requests, fleet_chat, the batch and
+    # demo loops are unchanged. OFF unless stored on -- see
+    # stall_skip_same_host_enabled().
+    "stall_skip_same_host": False,
     # ---- pressure-warm: when a model's best box is saturated for a while ----
     # A sustained run of "everyone who wants this model finds only a busy
     # box" is demand the preload loop should react to, not just tolerate.
@@ -12112,10 +14980,20 @@ DEFAULT_PUBLIC_SETTINGS: dict[str, Any] = {
     # Hosts tried first when they serve the model (by real host name; the
     # public reply only ever names the box alias), and hosts never used for
     # the demo however well they score -- the big boxes are for the keys.
-    # mac-desktop-1 and server-1, saturation first, since 2026-09-06: gpu-laptop-1 is
-    # the Athena box now and withdraws from routing during a voice session.
-    "demo_prefer_hosts": ["mac-desktop-1", "server-1"],
-    "demo_exclude_hosts": ["mac-laptop-1", "apu-box-1", "apu-tablet-1", "apu-tablet-2", "gpu-desktop-2"],
+    # mac-desktop-1 then mini-pc-1, saturation first, since 2026-11-22: the always-on
+    # boxes that keep the 9B resident after the fleet shrank to its core
+    # (2026-11-21). server-1 left the list and is excluded: it becomes the
+    # home of Athena's private persona model, and demo traffic routed there
+    # first would keep the 9B loaded beside it (each request restarts its
+    # ttl). The preload loop (preload_plan) warms a preferred host only when
+    # its fit is vram/unified, or it reports no fit metadata at all -- so
+    # mac-desktop-1, not a CPU box like mini-pc-1. apu-box-1 stays excluded
+    # (its one model slot is Flash-Next's); the retired big boxes (mac-laptop-1,
+    # apu-tablet-1, apu-tablet-2, gpu-desktop-2) left the list with the fleet. STORED
+    # settings win over these defaults, so a live hub changes only when the
+    # Public tab's demo settings are saved with the new lists.
+    "demo_prefer_hosts": ["mac-desktop-1", "mini-pc-1"],
+    "demo_exclude_hosts": ["apu-box-1", "server-1"],
     "demo_ip_rph": 5,
     "demo_max_tokens": 512,
     "demo_max_prompt_chars": 6000,
@@ -12199,6 +15077,9 @@ _PUBLIC_SETTING_BOUNDS: dict[str, tuple[float, float]] = {
     # Low bound 0, not 1: zero is the "use key_days" setting.
     "auto_issue_days": (0, 365),
     "busy_cooldown_seconds": (1, 300),
+    "lane_retry_after_s": (1, 3600),
+    # Low bound 0, not 1: zero is the "do not hold" setting.
+    "lane_queue_wait_s": (0, 3600),
     "overflow_max_slowdown": (0.0, 10.0),
     "pressure_warm_after_s": (5, 600),
     "pressure_warm_cooldown_s": (60, 3600),
@@ -12301,10 +15182,18 @@ def get_public_settings() -> dict:
                 out[key] = max(lo, min(hi, float(out[key])))
             else:
                 out[key] = max(int(lo), min(int(hi), int(out[key])))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):   # int(inf): a hand-edited row
             out[key] = DEFAULT_PUBLIC_SETTINGS[key]
     if out.get("fallback_when") not in ("not_resident", "unreachable", "never"):
         out["fallback_when"] = DEFAULT_PUBLIC_SETTINGS["fallback_when"]
+    # Only 'background' changes anything; 'interactive' is spelled ''.
+    out["fleet_key_lane"] = (LANE_BACKGROUND if clean_lane(out.get("fleet_key_lane"))
+                             == LANE_BACKGROUND else "")
+    out["background_key_prefixes"] = clean_key_prefixes(out.get("background_key_prefixes"))
+    out["lane_preempt"] = clean_flag(out.get("lane_preempt"), True)
+    out["lane_preempt_swap"] = clean_flag(out.get("lane_preempt_swap"), True)
+    out["stall_skip_same_host"] = clean_flag(out.get("stall_skip_same_host"), False)
+    out["busy_fallbacks"] = clean_busy_fallbacks(out.get("busy_fallbacks"))
     # A stored [] is a real choice ("no family grouping"); only a value that
     # is not a list at all falls back to the shipped order.
     fams = out.get("model_family_order")
@@ -12814,7 +15703,7 @@ async def resolve_targets(model: str, role: str = "primary", prompt_tokens: int 
         fids = _row_fleet_ids(row) or [model]
         pairs: list[tuple[str, str]] = []
         for fid in fids:
-            for cand in _routes_cache["cands"].get(fid, []):
+            for cand in _route_cands().get(fid, []):
                 pairs.append((cand, fid))
         ranked = await _score_host_model_pairs(pairs, **kw)
     elif model in fleet_roles():
@@ -12833,12 +15722,12 @@ async def resolve_targets(model: str, role: str = "primary", prompt_tokens: int 
 
 
 def _catalogue_row_online(fids: list[str]) -> bool:
-    cands = _routes_cache.get("cands", {})
+    cands = _route_cands()
     return any(cands.get(f) for f in fids)
 
 
 def _catalogue_row_resident(fids: list[str]) -> bool:
-    cands = _routes_cache.get("cands", {})
+    cands = _route_cands()
     running = _routes_cache.get("running", {})
     for f in fids:
         for cand in cands.get(f, []):
@@ -12854,7 +15743,7 @@ def _catalogue_row_resident_well(fids: list[str], role: str = "primary") -> bool
     that is warm only on the CPU backstop, or only on a card it spills out
     of, is resident in name and not in effect -- the fallback logic should
     treat it as cold, because that is what the caller will experience."""
-    cands = _routes_cache.get("cands", {})
+    cands = _route_cands()
     running = _routes_cache.get("running", {})
     for f in fids:
         for cand in cands.get(f, []):
@@ -12897,7 +15786,7 @@ def catalogue_ctx(row: dict) -> dict:
     if policy > 0:
         cap = min(cap, policy)
     known = known_model_ctx()
-    cands = _routes_cache.get("cands", {})
+    cands = _route_cands()
     per_host: dict[str, int] = {}
     online: dict[str, int] = {}
     for fid in fids:
@@ -12939,7 +15828,7 @@ def _catalogue_row_all_saturated(fids: list[str]) -> bool:
     different here than it does to the scorer or demo_host_policy. False
     (never trips the busy trigger) when the row has no online candidate at
     all -- that is the unreachable branch's job, not this one's."""
-    cands = _routes_cache.get("cands", {})
+    cands = _route_cands()
     any_cand = False
     for f in fids:
         for cand in cands.get(f, []):
@@ -12956,7 +15845,7 @@ def _catalogue_row_has_free_good_home(fids: list[str], role: str) -> bool:
     worth cold-loading onto (preload_capable). Used only to rank a busy-
     trigger substitute: escaping a queue only pays off if the box it lands
     on is actually a good one, not merely a box that happens to answer."""
-    cands = _routes_cache.get("cands", {})
+    cands = _route_cands()
     running = _routes_cache.get("running", {})
     for f in fids:
         for cand in cands.get(f, []):
@@ -13028,6 +15917,11 @@ async def pick_fallback(req_row: dict, role: str, settings: dict) -> dict | None
         cand_fids = _row_fleet_ids(row)
         if not _catalogue_row_online(cand_fids):
             continue
+        # A SUBSTITUTE is never a fleet key's cold load (fleet_key_cold_ok_
+        # models): that swap is for a request that ASKED for the model, never
+        # one the hub picked in place of something else.
+        if not any(_routes_cache.get("cands", {}).get(f) for f in cand_fids):
+            continue
         resident = _catalogue_row_resident_well(cand_fids, role)
         if busy:
             # Escaping a queue is the point of THIS trigger: a candidate
@@ -13069,7 +15963,306 @@ async def pick_fallback(req_row: dict, role: str, settings: dict) -> dict | None
     return best_row
 
 
-def render_fallback_notice(requested: str, served_row: dict, settings: dict) -> str:
+# ---- busy fallbacks (2026-12-10) --------------------------------------------
+#
+# pick_fallback above only ever swaps one CATALOGUE row for another of the same
+# architecture and a similar active size, and only when the substitute has a
+# good free home. Flash-Next (a 35B-class MoE served by one box) has no such
+# sibling in the fleet, so the busy trigger could never fire for it, and an
+# agent whose turn arrives while both of apu-box-1's slots are held by other
+# interactive work waited in llama.cpp's queue. The public setting
+# busy_fallbacks is the operator's explicit answer: {"<model>": ["<substitute>",
+# ...]}. When substitute_when_busy is on, the caller did not opt out
+# (X-Fleet-No-Fallback) and EVERY box that serves the model is full for this
+# request's lane, the first substitute that qualifies answers instead, and
+# the swap is disclosed with the same annotations pick_fallback's are
+# (X-Fleet-Fallback, x_fleet, the usage row's fallback_from).
+#
+# A substitute qualifies only if the key may use it (its allowed_models and
+# its agent profile's, exactly as for pick_fallback's), it is not a private
+# model, one of its boxes is free for this lane and not cooling, and that box's
+# context window is KNOWN and holds the estimated prompt plus the reply (an
+# unreported window does not count: a wrong guess there is a silent
+# truncation). Nothing qualifying leaves the request exactly as it was -- it
+# goes to the full box and waits there. A substitute's own entry is not
+# followed: one hop, never a chain.
+
+BUSY_FALLBACK_MAX_MODELS = 32
+BUSY_FALLBACK_MAX_SUBS = 8
+BUSY_FALLBACK_NAME_MAX = 200
+
+# What the hub did with busy_fallbacks lately, newest last, for the operator
+# (/admin/api/routes -> lanes.busy_fallbacks).
+_busy_fallback_log: list[dict] = []
+BUSY_FALLBACK_LOG_MAX = 50
+_busy_fallback_total = 0
+
+
+def clean_busy_fallbacks(raw: Any, strict: bool = False) -> dict[str, list[str]]:
+    """busy_fallbacks as {model id: [substitute id, ...]}. Lenient by default
+    (a setting row is read on every request and may have been edited by hand):
+    anything malformed is dropped. `strict` is for the PUT, where an operator
+    must be told rather than silently ignored: it raises ValueError naming
+    the first problem."""
+    def bad(msg: str) -> None:
+        if strict:
+            raise ValueError(msg)
+
+    if raw is None or raw == "":
+        return {}
+    if not isinstance(raw, dict):
+        bad("busy_fallbacks must be an object: {\"<model id>\": [\"<substitute id>\", ...]}")
+        return {}
+    out: dict[str, list[str]] = {}
+    for k, v in raw.items():
+        name = k.strip() if isinstance(k, str) else ""
+        if not name or len(name) > BUSY_FALLBACK_NAME_MAX:
+            bad("busy_fallbacks: a model id must be a non-empty string of at most "
+                + str(BUSY_FALLBACK_NAME_MAX) + " characters")
+            continue
+        if not isinstance(v, list):
+            bad("busy_fallbacks[" + name + "] must be a list of substitute model ids")
+            continue
+        subs: list[str] = []
+        for item in v:
+            sub = item.strip() if isinstance(item, str) else ""
+            if not sub or len(sub) > BUSY_FALLBACK_NAME_MAX:
+                bad("busy_fallbacks[" + name + "]: every substitute must be a "
+                    "non-empty model id string")
+                continue
+            if sub == name:
+                bad("busy_fallbacks[" + name + "] lists itself as a substitute")
+                continue
+            if sub in subs:
+                bad("busy_fallbacks[" + name + "] lists " + sub + " twice")
+                continue
+            subs.append(sub)
+        if len(subs) > BUSY_FALLBACK_MAX_SUBS:
+            bad("busy_fallbacks[" + name + "] has more than "
+                + str(BUSY_FALLBACK_MAX_SUBS) + " substitutes")
+            subs = subs[:BUSY_FALLBACK_MAX_SUBS]
+        if subs:
+            if len(out) >= BUSY_FALLBACK_MAX_MODELS:
+                bad("busy_fallbacks has more than " + str(BUSY_FALLBACK_MAX_MODELS)
+                    + " models")
+                break
+            out[name] = subs
+    return out
+
+
+def _model_spellings(name: str, local: dict[str, str]) -> set[str]:
+    """Every name `name` is known by, so an entry and a request meet whichever
+    spelling each used: the name, this box's alias target for it, the fleet's
+    canonical spelling, and -- for a public catalogue id or a fleet id a row
+    claims -- the row's public id and all its fleet ids."""
+    names = {name, _resolve_local(local, name)}
+    row = _catalogue_row_for(name)
+    if row is not None:
+        names.add(str(row.get("public_id") or ""))
+        names.update(_row_fleet_ids(row))
+    names |= {SPELLING_TO_CANONICAL.get(n, n) for n in names}
+    return {n for n in names if n}
+
+
+def busy_fallback_for(model: str, mapping: dict[str, list[str]]) -> tuple[str, list[str]]:
+    """(the entry's own key, its substitutes) for the entry that names `model`
+    under any of its spellings, or ("", [])."""
+    if not mapping or not model:
+        return "", []
+    local = _local_ids()
+    want = _model_spellings(str(model).strip(), local)
+    for entry, subs in mapping.items():
+        if _model_spellings(entry, local) & want:
+            return entry, list(subs)
+    return "", []
+
+
+async def _busy_candidate(sub: str, *, key: dict, agent: dict | None, local: dict[str, str],
+                          asked: set[str], private: set[str], prompt_est: int,
+                          gen_est: int, lane: str, ctx_limit: int | None) -> dict:
+    """Judge one substitute. {"model", "qualifies", "why", "targets": [...every
+    box it could run on, with the facts that decided it...], "_targets": the
+    (host, fleet id) pairs that qualify, best first, "_ladder"}."""
+    out: dict[str, Any] = {"model": sub, "qualifies": False, "why": "", "targets": [],
+                           "_targets": [], "_ladder": None}
+    names = _model_spellings(sub, local)
+    if names & asked:
+        out["why"] = "it is the model that was asked for"
+        return out
+    if names & private:
+        out["why"] = "it is a private model"
+        return out
+    allowed, ladder, _why = key_model_gate(key, sub)
+    if not allowed:
+        out["why"] = "the key may not use it (allowed_models)"
+        return out
+    try:
+        agent_allowed = json.loads((agent or {}).get("allowed_models") or "[]") if agent else []
+    except (TypeError, json.JSONDecodeError):
+        agent_allowed = []
+    if agent_allowed and not ({sub, _resolve_local(local, sub)} & set(agent_allowed)):
+        out["why"] = "the key's agent profile may not use it (allowed_models)"
+        return out
+    need = max(0, int(prompt_est)) + max(0, int(gen_est))
+    try:
+        resolved = await resolve_targets(
+            sub, role="primary", prompt_tokens=prompt_est, gen_tokens=gen_est,
+            need_ctx=need, ladder=ladder)
+    except Exception:  # noqa: BLE001 -- routing is best-effort
+        resolved = []
+    kept = [t for t in key_filter_targets(key, resolved)
+            if not (not t[0] and {t[1]} & private)]
+    if not kept:
+        out["why"] = "no box serves it for this key"
+        return out
+    if agent:
+        # exclude_hosts holds for the substitute as it does for the model that
+        # was asked for -- on the WHOLE list of boxes serving it, before the
+        # busy ones are dropped: a substitute never lands on a box the profile
+        # excludes just because it is the only one that is free.
+        _prefer, exclude = _agent_host_policy_lists(agent)
+        if exclude:
+            banned = set(exclude)
+            kept = [t for t in kept if (t[0] or HOST_NAME).lower() not in banned]
+            if not kept:
+                out["why"] = ("every box that serves it is on the key's exclude_hosts")
+                return out
+    qualifying: list[tuple[str, str]] = []
+    counts = {"saturated": 0, "cooling": 0, "ctx": 0}
+    for cand, fid in kept:
+        host = cand or HOST_NAME
+        saturated = _host_saturated(cand, fid, lane)
+        cooling = host_cooling(host)
+        ctx = host_model_ctx(cand, fid)
+        fits = ctx > 0 and ctx >= need
+        out["targets"].append({"host": host, "fleet_id": fid, "saturated": saturated,
+                               "cooling": cooling, "ctx": ctx, "fits": fits})
+        if saturated:
+            counts["saturated"] += 1
+        elif cooling:
+            counts["cooling"] += 1
+        elif not fits:
+            counts["ctx"] += 1
+        else:
+            qualifying.append((cand, fid))
+    if not qualifying:
+        out["why"] = ("no box that is free for this lane, not cooling and holding "
+                      + str(need) + " tokens of context ("
+                      + str(counts["saturated"]) + " full, " + str(counts["cooling"])
+                      + " cooling, " + str(counts["ctx"]) + " too small or unreported)")
+        return out
+    if agent and len(qualifying) > 1:
+        prefer, exclude = _agent_host_policy_lists(agent)
+        if prefer or exclude:
+            qualifying = agent_host_policy(qualifying, prefer, exclude)
+    if ctx_limit and len(qualifying) > 1:
+        qualifying = sorted(qualifying, key=lambda t: _ctx_rank(t, ctx_limit))
+    out["qualifies"] = True
+    out["why"] = "ok"
+    out["_targets"] = qualifying
+    out["_ladder"] = ladder
+    return out
+
+
+async def busy_fallback_decide(key: dict, agent: dict | None, model: str,
+                               targets: list[tuple[str, str]], prompt_est: int,
+                               gen_est: int, *, no_fallback: bool = False,
+                               lane: str | None = None, ctx_limit: int | None = None,
+                               explain: bool = False) -> dict:
+    """Should this request be answered by a busy_fallbacks substitute, and
+    which? `targets` is the request's own resolved, key-filtered target list.
+
+    The one decision, shared by the /v1 proxy (which acts on `substitute`,
+    `_targets` and `_ladder`) and /admin/api/resolve (which shows all of it,
+    with `explain`: every substitute is judged and the ones a real request
+    would not reach are listed too), so the preview cannot disagree with
+    routing."""
+    settings = get_public_settings()
+    mapping = settings.get("busy_fallbacks") or {}
+    lane = _REQUEST_LANE.get() if lane is None else lane
+    out: dict[str, Any] = {
+        "configured": bool(mapping), "matched": "", "substitutes": [],
+        "enabled": bool(settings.get("substitute_when_busy", True)),
+        "opted_out": bool(no_fallback), "lane": lane, "all_saturated": False,
+        "substitute": "", "would_substitute": "", "reason": "", "candidates": [],
+        "_targets": [], "_ladder": None,
+    }
+    if not mapping:
+        out["reason"] = "busy_fallbacks is empty"
+        return out
+    matched, subs = busy_fallback_for(model, mapping)
+    out["matched"], out["substitutes"] = matched, subs
+    if not matched:
+        out["reason"] = "busy_fallbacks has no entry for this model"
+        return out
+    out["all_saturated"] = bool(targets) and all(
+        _host_saturated(c, f, lane) for c, f in targets)
+    blocker = ""
+    if not out["enabled"]:
+        blocker = "substitute_when_busy is off"
+    elif no_fallback:
+        blocker = "the request opted out (X-Fleet-No-Fallback)"
+    elif lane == LANE_BACKGROUND:
+        # Background work is the work that WAITS: held, then lane_busy, and
+        # asked again by its caller (lane_queue_wait_s). The list is the
+        # agents' relief valve, so an interactive turn is not queued behind
+        # two slots of other people's work; a batch job's answer from a
+        # smaller model, with a notice written into its text, is not a
+        # relief to anyone, and with one agent request in flight apu-box-1 is
+        # already "full" for this lane (the reserve).
+        blocker = "a background request waits for the model it asked for"
+    elif not out["all_saturated"]:
+        blocker = "a box that serves it has a free slot for this lane"
+    if blocker and not explain:
+        out["reason"] = blocker
+        return out
+    local = _local_ids()
+    asked = _model_spellings(str(model).strip(), local)
+    private = private_model_ids()
+    for sub in subs:
+        cand = await _busy_candidate(
+            sub, key=key, agent=agent, local=local, asked=asked, private=private,
+            prompt_est=prompt_est, gen_est=gen_est, lane=lane, ctx_limit=ctx_limit)
+        out["candidates"].append(
+            {k: v for k, v in cand.items() if not k.startswith("_")})
+        if cand["qualifies"] and not out["would_substitute"]:
+            out["would_substitute"] = sub
+            if not blocker:
+                out["substitute"] = sub
+                out["_targets"], out["_ladder"] = cand["_targets"], cand["_ladder"]
+        if out["would_substitute"] and not explain:
+            break
+    if blocker:
+        out["reason"] = blocker
+    elif out["substitute"]:
+        out["reason"] = "every box is full for this lane; " + out["substitute"] + " qualifies"
+    else:
+        out["reason"] = "every box is full for this lane but no substitute qualifies"
+    return out
+
+
+def _note_busy_fallback(key: dict, requested: str, served: str, lane: str,
+                        targets: list[tuple[str, str]]) -> None:
+    global _busy_fallback_total
+    _busy_fallback_total += 1
+    _busy_fallback_log.append({
+        "at": now(), "key_id": key.get("id"), "key": str(key.get("name") or ""),
+        "requested": requested, "served": served, "lane": lane,
+        "hosts": [c or HOST_NAME for c, _f in targets],
+    })
+    del _busy_fallback_log[:-BUSY_FALLBACK_LOG_MAX]
+    log.info("busy fallback: %s -> %s for key %s (%s lane): every box serving %s "
+             "is full", requested, served, key.get("id"), lane, requested)
+
+
+def render_fallback_notice(requested: str, served_row: dict, settings: dict,
+                           served_id: str = "") -> str:
+    if not served_row and served_id:
+        # A substitute that has no catalogue row (a busy_fallbacks one): the
+        # template's architecture and size would read ", ~B active", so say what
+        # is known.
+        return ("[Fleet notice: " + requested + " was not available, so this reply "
+                "came from " + served_id + ". Your key is unchanged.]\n\n")
     text = str(settings.get("fallback_notice_text")
               or DEFAULT_PUBLIC_SETTINGS["fallback_notice_text"])
     try:
@@ -13111,17 +16304,22 @@ def public_notices(fallback: dict | None, ctx_cut: dict | None, host: str,
     headers: dict[str, str] = {}
     shown = (public_alias(host) if (public and host) else host)
     if fallback:
+        # `reason` rides on a substitution that was not pick_fallback's own
+        # (a busy_fallbacks one says "busy"); the others read as they always did.
+        why = fallback.get("reason") or settings.get("fallback_when")
         xf.update({"requested": fallback["requested"],
                    "served": fallback["served"], "host": shown,
-                   "reason": settings.get("fallback_when")})
+                   "reason": why})
         headers["X-Fleet-Fallback"] = (
             "requested=" + str(fallback["requested"]) + "; served="
-            + str(fallback["served"]) + "; host=" + str(shown))
+            + str(fallback["served"]) + "; host=" + str(shown)
+            + ("; reason=" + str(fallback["reason"]) if fallback.get("reason") else ""))
         if settings.get("fallback_notice", True):
             served_row = public_catalogue()["by_public"].get(
                 fallback["served"], {})
             parts.append(render_fallback_notice(
-                fallback["requested"], served_row, settings))
+                fallback["requested"], served_row, settings,
+                served_id=str(fallback["served"])))
     if ctx_cut:
         req, got = int(ctx_cut["requested"]), int(ctx_cut["granted"])
         xf["ctx"] = {"requested": req, "granted": got, "host": shown}
@@ -13880,6 +17078,10 @@ def _warm_better_host(current_tier: int, fids: list[str], role: str,
             continue
         if _inflight.get(host, 0) > 0:
             continue
+        if resident_guard_blocks_host(host, fids):
+            # Registering a model there and loading it is exactly the swap the
+            # resident-only guard exists to prevent (see resident_only_policy).
+            continue
         klass = host_class(host)
         if klass not in ("gpu", "big"):
             continue
@@ -14054,8 +17256,14 @@ async def _warm_load(item: dict, key_row: dict) -> None:
     record_usage(key_row, str(item.get("public_id") or fid), "/v1/warm", False,
                  status, usage, None, int((time.time() - started) * 1000), host=host)
     if status >= 400:
-        _mark_host_down(host, COOLDOWN_UPSTREAM_5XX if status >= 500 else 5.0,
-                        "warm-up answered HTTP " + str(status))
+        # A lane decline (409 lane_yield, 503 lane_busy / lane_preempted: the
+        # warm-up runs in its key's lane, so a background Fleet Pass can be
+        # asked to wait or be stopped for an agent) is a box that is busy, not
+        # broken: nothing is cooled, which would close it to the very agents
+        # the decline was for. The link still reports it could not warm.
+        if not lane_soft_busy(status, getattr(r, "content", b"") or b""):
+            _mark_host_down(host, COOLDOWN_UPSTREAM_5XX if status >= 500 else 5.0,
+                            "warm-up answered HTTP " + str(status))
         raise RuntimeError("the machine answered HTTP " + str(status))
     _mark_host_ok(host)
     _clear_stall(host)
@@ -14179,6 +17387,18 @@ async def public_warm_start(token: str, request: Request) -> JSONResponse:
     placeholder = {"items": [], "key": key, "started": time.time(),
                    "done": False, "finished": None}
     _warm_jobs[token] = placeholder
+    # A warm link belongs to a Fleet Pass, so it plans -- and _warm_run, a task
+    # created below that copies this context, loads -- the way that key's own
+    # request would be routed: a model it may cold-load on a resident-only box
+    # (fleet_key_cold_ok_models) is warmed there, not on a box that cannot
+    # finish a call, and not reported as served by nobody.
+    _FLEET_KEY_ROUTING.set(public_key_for(int(key["id"])) is not None)
+    # ...and in that key's lane (a background Fleet Pass warms in the background
+    # lane: it yields to the reserve like its own requests do), but as work that
+    # asks the engine on nobody's behalf: a warm-up never stops a job to get its
+    # one token (_NO_PREEMPT).
+    _REQUEST_LANE.set(key_lane(key))
+    _NO_PREEMPT.set(True)
     try:
         items = await plan_warm(row)
     except Exception as exc:  # noqa: BLE001 -- a planning failure must clear the slot
@@ -14328,8 +17548,8 @@ def preload_plan() -> list[dict]:
     # Two things are kept warm: the featured public model on every box that
     # can hold it, and -- since 2026-09-06 -- the demo model on the demo's
     # own preferred hosts (demo_prefer_hosts), because the box that used to
-    # hold the demo model resident (gpu-laptop-1) became the Athena box and now
-    # withdraws from routing whenever a voice session is live. A preferred
+    # hold the demo model resident (gpu-laptop-1) became the Athena box and then
+    # withdrew from routing whenever a voice session is live. A preferred
     # demo host that reports no fit metadata at all (an Ollama box, which
     # reports none) is trusted on the operator's word: listing it in
     # demo_prefer_hosts IS the statement that it can hold the model.
@@ -14681,6 +17901,41 @@ _warm_on_load_pending: set[str] = set()    # arrived, not yet warmed
 _warm_on_load_state: dict[str, dict] = {}  # id -> the last attempt
 _warm_on_load_done: dict[str, float] = {}  # id -> when its last warm-up finished
 _warm_on_load_runs: dict[str, int] = {}     # id -> warm-ups sent so far (the prompt salt)
+# id -> {"ttl": seconds or None, "embedding": bool}, from what /running said
+# last tick. Empty (a test's fake, an engine that does not say) means "not
+# known", and not known keeps the warm-up and the refresh exactly as before.
+_warm_on_load_meta: dict[str, dict] = {}
+
+
+def _warm_skip_reason(mid: str, *, refresh: bool) -> str | None:
+    """Why `mid` gets no warm-up (or, with refresh=True, no idle refresh),
+    or None when it does.
+
+    An embedding model has no chat template to complete: every warm request
+    to one was an HTTP 500 (blackbox's nomic-embed-text-v1.5, every ten
+    minutes, 2026-11-06).
+
+    A model with a ttl is resident because somebody used it, not by design,
+    and the refresh defeated the ttl: the warm request is a request, it
+    restarts llama-swap's idle clock, and 600 s < 900 s, so the model never
+    unloaded. On blackbox -- a CPU reserve whose README promises nothing warm
+    and every model gone fifteen minutes after its last request --
+    nemotron3.5-lightning-30b (19.8 GiB of a 31.4 GiB box) stayed resident
+    and got a 1.7k-token, ten-thread, cache-off prefill every ~11 minutes
+    for 41 hours: 170 of them, and by the log's count of 15 s watchdog
+    lines one more in flight -- running for minutes, where they took 45 s --
+    when the box stopped at 18:01 MDT on 2026-10-26, dead until somebody
+    pressed the power button eleven days later. The refresh exists for weights a resident-BY-
+    DESIGN model (ttl 0) lets drift to the page file (apu-tablet-1, its
+    docstring above); a ttl'd model that sits idle is meant to go, so the
+    arrival warm-up still runs for it and the refresh does not."""
+    meta = _warm_on_load_meta.get(mid) or {}
+    if meta.get("embedding"):
+        return "an embedding model: there is no completion to warm it with"
+    ttl = meta.get("ttl")
+    if refresh and isinstance(ttl, int) and ttl > 0:
+        return "ttl %ds: left to unload when idle, not refreshed" % ttl
+    return None
 
 
 def warm_on_load_enabled(system: str | None = None, env: str | None = None) -> bool:
@@ -14756,6 +18011,7 @@ async def _ready_model_ids() -> set[str] | None:
     if r.status_code != 200:
         return None
     out: set[str] = set()
+    meta: dict[str, dict] = {}
     try:
         data = r.json()
     except Exception:  # noqa: BLE001
@@ -14766,6 +18022,16 @@ async def _ready_model_ids() -> set[str] | None:
         mid = m.get("model") or m.get("id")
         if mid and str(m.get("state") or "ready") == "ready":
             out.add(str(mid))
+            # llama-swap's /running carries each model's ttl and launch
+            # command; both decide what a warm-up may do (_warm_skip_reason).
+            try:
+                ttl = int(m["ttl"]) if m.get("ttl") is not None else None
+            except (TypeError, ValueError):
+                ttl = None
+            meta[str(mid)] = {"ttl": ttl,
+                              "embedding": "--embedding" in str(m.get("cmd") or "")}
+    _warm_on_load_meta.clear()
+    _warm_on_load_meta.update(meta)
     return out
 
 
@@ -14879,6 +18145,12 @@ async def _warm_on_load_tick() -> list[str]:
             _warm_on_load_done.pop(mid, None)
     warmed: list[str] = []
     for mid in sorted(_warm_on_load_pending):
+        why = _warm_skip_reason(mid, refresh=False)
+        if why:
+            _warm_on_load_pending.discard(mid)
+            _warm_on_load_state[mid] = {"model": mid, "at": now(), "status": "skipped",
+                                        "ms": None, "detail": why}
+            continue
         busy = _inflight.get(HOST_NAME, 0) > 0
         recent = _box_idle_for() < WARM_ON_LOAD_IDLE
         if busy or recent:
@@ -14894,7 +18166,7 @@ async def _warm_on_load_tick() -> list[str]:
             if mid in _warm_on_load_pending or mid in warmed:
                 continue
             done = _warm_on_load_done.get(mid)
-            if not done:
+            if not done or _warm_skip_reason(mid, refresh=True):
                 continue
             # Re-checked per model, not once per tick: a warm-up above (or
             # a real request that arrived meanwhile) changes both answers.
@@ -15002,9 +18274,22 @@ _PUBLIC_ENGINE_KIND = {"llama-swap": "llama.cpp", "ollama": "ollama", "none": "n
 async def public_models_payload() -> list[dict]:
     """Every enabled catalogue row, with live availability against the
     current routing table -- shared by /public/api/models and the models
-    section of /public/api/overview."""
+    section of /public/api/overview.
+
+    Read as a FLEET KEY sees the fleet, because that is who this catalogue is
+    for: a model a fleet key may cold-load on a resident-only box (and nowhere
+    else) is `available` with `on_demand: true`, never `offline`."""
     await model_routes()
-    cands = _routes_cache.get("cands", {})
+    token = _FLEET_KEY_ROUTING.set(True)
+    try:
+        return _public_models_rows()
+    finally:
+        _FLEET_KEY_ROUTING.reset(token)
+
+
+def _public_models_rows() -> list[dict]:
+    cands = _route_cands()
+    plain = _routes_cache.get("cands", {})
     running = _routes_cache.get("running", {})
     settings = get_public_settings()
     # Enabled first, THEN ordered: a disabled row must not get a vote on where
@@ -15018,13 +18303,18 @@ async def public_models_payload() -> list[dict]:
     for row in rows:
         hosts: set[str] = set()
         resident = False
+        everyone = False      # some box would serve it to ANY key, not only a fleet key
         for fid in _row_fleet_ids(row):
+            everyone = everyone or bool(plain.get(fid))
             for cand in cands.get(fid, []):
                 hname = cand or HOST_NAME
                 hosts.add(hname)
                 if fid in running.get(hname, set()):
                     resident = True
         availability = "resident" if resident else ("available" if hosts else "offline")
+        # Reachable only by a fleet key's cold load (fleet_key_cold_ok_models):
+        # "available on demand" -- the first request waits for the box to load it.
+        on_demand = bool(hosts) and not resident and not everyone
         cx = catalogue_ctx(row)
         ctx_max = int(cx["best"])
         out.append({
@@ -15049,6 +18339,7 @@ async def public_models_payload() -> list[dict]:
                           for h, c in sorted(cx["hosts"].items(),
                                              key=lambda kv: (-kv[1], kv[0]))],
             "availability": availability,
+            "on_demand": on_demand,
             "hosts": sorted({public_alias(h) for h in hosts}),
         })
     return out
@@ -15621,6 +18912,31 @@ def agent_host_policy(targets: list[tuple[str, str]], prefer: list[str],
     return _host_policy(targets, prefer, exclude)
 
 
+def agent_policy_targets(agent: dict | None, targets: list[tuple[str, str]],
+                         ) -> tuple[list[tuple[str, str]], list[str]]:
+    """What one key's agent profile leaves of a candidate list, and which
+    boxes it took out: (targets, the excluded boxes' names, sorted).
+
+    The one read of exclude_hosts for the three routing paths -- the /v1 proxy,
+    its lane-hold re-resolve and the admin resolve view -- so the three cannot
+    disagree. (_busy_candidate reads the same lists for a substitute's own box
+    list, before the busy boxes are dropped.) A list of ONE box is
+    judged like any other -- exclude_hosts that held only when the model had a
+    second home let a key that excluded apu-box-1 reach it for the one model only
+    apu-box-1 serves. The result may be empty, and the caller decides what that
+    means (a non-empty `excluded` with no targets is "every box is excluded",
+    not "nothing serves it"). No agent, or a profile with no host lists, is a
+    no-op that returns `targets` itself."""
+    prefer, exclude = _agent_host_policy_lists(agent)
+    if not targets or not (prefer or exclude):
+        return targets, []
+    kept = agent_host_policy(targets, prefer, exclude)
+    left = {(h or HOST_NAME).lower() for h, _ in kept}
+    dropped = sorted({(h or HOST_NAME) for h, _ in targets
+                      if (h or HOST_NAME).lower() not in left})
+    return kept, dropped
+
+
 async def demo_candidates(settings: dict, prompt_tokens: int = 0, gen_tokens: int = 256,
                           ) -> list[dict]:
     """Every box the demo may answer from, best first, with what it holds."""
@@ -15901,6 +19217,9 @@ async def demo_stream(request: Request, msgs: list[dict], settings: dict, ip: st
                 send_client = peer_client
                 hdrs["authorization"] = "Bearer " + pk
                 hdrs["x-fleet-origin"] = HOST_NAME + "/" + str(job["id"])
+                # An anonymous visitor's demo yields to every key's work: the
+                # peer reads the hub's key as interactive unless told otherwise.
+                hdrs[LANE_HEADER] = LANE_BACKGROUND
             if send_client is None:
                 tried.append(c["box"] + " (no upstream)")
                 continue
@@ -15909,6 +19228,7 @@ async def demo_stream(request: Request, msgs: list[dict], settings: dict, ip: st
             if untrack:
                 untrack()
             untrack = _track(hname)
+            note_resident_cold_route(cand, fid)
             deadline = _ttfb_deadline(prompt_est, bool(c["resident"])) if more else DEMO_LAST_DEADLINE
             try:
                 work: Any = asyncio.wait_for(send_client.send(req, stream=True), timeout=deadline)
@@ -15952,6 +19272,18 @@ async def demo_stream(request: Request, msgs: list[dict], settings: dict, ip: st
                 cooldown = _busy_cooldown_seconds() if kind == "busy" else COOLDOWN_UPSTREAM_5XX
                 if kind == "model_missing":
                     _routes_cache["t"] = 0.0
+                if lane_soft_busy(st, raw_body):
+                    # The demo goes to a peer as background work: a box that
+                    # yielded it (409 lane_yield) or stopped it for an agent
+                    # (503 lane_preempted) is busy, not broken. Next box, and
+                    # no cooldown -- that would close it to the agents too.
+                    if more:
+                        continue
+                    status_out = 502
+                    yield _sse({"type": "error", "code": "upstream",
+                                "message": c["box"] + " answered with an error (HTTP "
+                                + str(st) + ")", "remaining": remaining})
+                    return
                 if more and _upstream_failed(st, "chat/completions", raw_body):
                     _mark_host_down(hname, cooldown, "demo: HTTP " + str(st) + " for " + fid)
                     continue
@@ -16118,6 +19450,9 @@ async def public_demo_status(request: Request) -> dict:
 
 @app.post("/public/api/demo")
 async def public_demo(request: Request):
+    # The tour demo is not a key, and never a fleet key: it may not cause the
+    # cold swap a fleet key may (_route_cands).
+    _FLEET_KEY_ROUTING.set(False)
     require_intake_token(request)
     settings = get_public_settings()
     ip = client_ip(request)
@@ -16222,6 +19557,7 @@ async def _fleet_live_for_row(row: dict) -> dict:
     await model_routes()
     cands = _routes_cache.get("cands", {})
     running = _routes_cache.get("running", {})
+    held = _guarded_now()
     out: dict[str, dict] = {}
     for fid in _row_fleet_ids(row):
         hosts = [c or HOST_NAME for c in cands.get(fid, [])]
@@ -16234,7 +19570,12 @@ async def _fleet_live_for_row(row: dict) -> dict:
             for m in (snap["data"].get("models_running") or []):
                 if isinstance(m, dict) and str(m.get("id")) == fid and m.get("n_ctx"):
                     n_ctx[h] = m["n_ctx"]
-        out[fid] = {"hosts": hosts, "resident": resident, "n_ctx": n_ctx}
+        out[fid] = {"hosts": hosts, "resident": resident, "n_ctx": n_ctx,
+                    # Boxes that have this fleet id but the resident-only
+                    # guard is not routing it to right now (not in `hosts`),
+                    # each with why. Empty unless a box opts in.
+                    "guarded": [{"host": h, "reason": why}
+                                for h, why in sorted((held.get(fid) or {}).items())]}
     return out
 
 
@@ -17085,6 +20426,43 @@ async def admin_public_settings_put(
     payload = await request.json()
     if not isinstance(payload, dict):
         raise HTTPException(400, "body must be an object")
+    # The settings of the priority-lane work are checked here, where a
+    # mistake can be told to the operator; everywhere else they are read
+    # leniently (get_public_settings) so a hand-edited row can never break
+    # routing.
+    if "busy_fallbacks" in payload:
+        try:
+            payload["busy_fallbacks"] = clean_busy_fallbacks(
+                payload["busy_fallbacks"], strict=True)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    for flag in ("lane_preempt", "lane_preempt_swap", "stall_skip_same_host"):
+        if flag in payload and not isinstance(payload[flag], bool):
+            raise HTTPException(400, flag + " must be true or false")
+    if "background_key_prefixes" in payload:
+        try:
+            payload["background_key_prefixes"] = clean_key_prefixes(
+                payload["background_key_prefixes"], strict=True)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    # The lane settings that decide how employer-facing keys are treated: a typo
+    # is told to the operator, not stored as '' (which would put Fleet Pass keys
+    # back in the interactive lane while the form said otherwise). Read
+    # leniently everywhere else.
+    if "fleet_key_lane" in payload:
+        raw_lane = payload["fleet_key_lane"]
+        lane_word = "" if raw_lane is None else (
+            raw_lane.strip().lower() if isinstance(raw_lane, str) else None)
+        if lane_word not in ("", LANE_INTERACTIVE, LANE_BACKGROUND):
+            raise HTTPException(
+                400, "fleet_key_lane must be '', 'interactive' or 'background'")
+        payload["fleet_key_lane"] = "" if lane_word == LANE_INTERACTIVE else lane_word
+    for knob in ("lane_retry_after_s", "lane_queue_wait_s"):
+        if knob in payload:
+            val = payload[knob]
+            if (isinstance(val, bool) or not isinstance(val, (int, float))
+                    or val != val or val in (float("inf"), float("-inf"))):
+                raise HTTPException(400, knob + " must be a number of seconds")
     out = set_public_settings(payload)
     # "Configured" has to mean a mail can actually go out: a host with a
     # username and no password authenticates nowhere, and reporting that as
@@ -17169,19 +20547,44 @@ async def whoami(admin: dict = Depends(require_admin)) -> dict:
 
 _props_cache: dict[str, tuple[float, dict]] = {}
 
+# ---- a model that is only being WATCHED must still be allowed to go idle ----
+#
+# llama-swap counts a model's ttl from the last request it proxied to that
+# model, and a request under /upstream/<id>/ is such a request (the lever
+# touch_upstream() pulls on purpose). The status builder used to read
+# /upstream/<id>/props for every running model behind a 20-second cache, and
+# status is built every ~10 s on every box: by the hub's telemetry poll of
+# /admin/api/status and by the box's own _public_overview_warm_loop. That is
+# one /props request every 20-odd seconds -- the "27 in ten minutes" in
+# server-1's llama-swap journal -- so a ttl 900 model that anyone was merely
+# looking at was never idle for 900 s and never unloaded: 16 hours on
+# server-1 (12.5 GB of an 18.8 GB box) and 17 on blackbox, 2026-11-21.
+#
+# So the telemetry path now reads /props ONCE PER LOAD and remembers the
+# answer for as long as that load lasts. "That load" is what /running says:
+# the model has been listed `ready` on every read since, with the same launch
+# command (a re-rendered config is a different command, so a different load).
+# A model that leaves /running, or stops being ready, is forgotten and read
+# again the next time it turns up. A box whose engine cannot answer /props is
+# asked a bounded number of times per load rather than forever.
+#
+# mid -> {"sig": the launch /running reported, "known": props were read,
+#         "tries": reads attempted for this load, "at": when the last one was}
+_props_seen: dict[str, dict] = {}
+PROPS_RETRY_S = 20.0    # between attempts while the answer is still unknown
+PROPS_MAX_TRIES = 3     # per load; after that the box simply does not say
 
-async def upstream_props(mid: str) -> dict:
-    """Context size and slot count for one RESIDENT model, read from its own
-    llama-server through llama-swap's per-model proxy.
 
-    Only ever called for a model llama-swap already lists as running: asking
-    for a model that is not loaded would make llama-swap load it, which is the
-    opposite of telemetry. Cached briefly because the dashboard polls status
-    every few seconds and this answer only changes on a reload."""
-    hit = _props_cache.get(mid)
-    if hit and time.time() - hit[0] < 20:
-        return hit[1]
-    out: dict = {}
+def _props_now() -> float:
+    """The clock the props bookkeeping above reads -- its own seam, so a test
+    can move it without moving time for every other loop in the process."""
+    return time.time()
+
+
+async def _read_props(mid: str) -> dict | None:
+    """One GET of a model's own /props through llama-swap, or None when it
+    did not answer usably. THIS IS A REQUEST TO THE MODEL: llama-swap restarts
+    its idle clock, and loads the model if it is not resident."""
     try:
         assert client is not None
         r = await client.get("/upstream/" + quote(mid, safe="") + "/props",
@@ -17189,14 +20592,91 @@ async def upstream_props(mid: str) -> dict:
         if r.status_code == 200:
             d = r.json()
             gen = d.get("default_generation_settings") or {}
-            out = {
+            return {
                 "n_ctx": gen.get("n_ctx") or d.get("n_ctx"),
                 "slots": d.get("total_slots"),
             }
     except Exception:  # noqa: BLE001
-        out = {}
-    _props_cache[mid] = (time.time(), out)
+        pass
+    return None
+
+
+async def upstream_props(mid: str) -> dict:
+    """Context size and slot count for one RESIDENT model, read from its own
+    llama-server through llama-swap's per-model proxy -- asked NOW.
+
+    For a caller that has just loaded the model and wants the number read
+    back (_try_load). It is a request to the model, so it restarts the
+    model's idle clock: telemetry must go through resident_props() instead,
+    which asks once per load. Asking for a model that is not loaded would
+    make llama-swap load it, which is the opposite of telemetry."""
+    hit = _props_cache.get(mid)
+    if hit and _props_now() - hit[0] < PROPS_RETRY_S:
+        return hit[1]
+    out = await _read_props(mid) or {}
+    _props_cache[mid] = (_props_now(), out)
     return out
+
+
+def _load_signature(row: dict) -> str:
+    """What tells one load of a model from the next in a /running row: the
+    command llama-swap launched it with (and where it listens). Empty for an
+    engine that reports neither, which leaves "listed ready on every read
+    since" as the whole test."""
+    return str(row.get("cmd") or "") + "\x00" + str(row.get("proxy") or "")
+
+
+async def resident_props(mid: str, sig: str = "") -> dict:
+    """upstream_props() for the status builder: the answer for THIS load of
+    `mid`, read from the model at most once.
+
+    Only for a model /running lists as ready (swap_running). Every call after
+    the first successful read is answered from memory, whatever its age --
+    that is the point: N status polls of an idle model are zero requests to
+    it, so its ttl runs out exactly as if nobody were watching."""
+    now_ = _props_now()
+    seen = _props_seen.get(mid)
+    if seen is not None and seen.get("sig") != sig:
+        # Same id, different launch: reloaded with other settings.
+        _props_seen.pop(mid, None)
+        _props_cache.pop(mid, None)
+        seen = None
+    hit = _props_cache.get(mid)
+    if seen is None:
+        if hit and hit[1] and now_ - hit[0] < PROPS_RETRY_S:
+            # Read back a moment ago by the load path (_try_load): the same
+            # load, already known. No second request for it.
+            _props_seen[mid] = {"sig": sig, "known": True, "tries": 0, "at": hit[0]}
+            return hit[1]
+        seen = _props_seen[mid] = {"sig": sig, "known": False, "tries": 0, "at": 0.0}
+    if seen["known"]:
+        if hit is not None:
+            return hit[1]
+        # The answer was dropped under us (an unload elsewhere on the box
+        # clears the whole cache). Learn it again, once.
+        seen.update(known=False, tries=0, at=0.0)
+    if seen["tries"] >= PROPS_MAX_TRIES or now_ - seen["at"] < PROPS_RETRY_S:
+        return hit[1] if hit else {}
+    # Claimed before the await, so two status builds racing for the first
+    # look at a fresh load send one request, not one each.
+    seen["tries"] += 1
+    seen["at"] = now_
+    out = await _read_props(mid)
+    if out is None:
+        _props_cache[mid] = (_props_now(), {})
+        return {}
+    _props_cache[mid] = (_props_now(), out)
+    if _props_seen.get(mid) is seen:
+        seen["known"] = True
+    return out
+
+
+def _forget_props(still_ready: set[str]) -> None:
+    """Drop what was learned about every load that is over: a model that is
+    no longer listed ready gets a fresh read if it comes back."""
+    for mid in [m for m in _props_seen if m not in still_ready]:
+        _props_seen.pop(mid, None)
+        _props_cache.pop(mid, None)
 
 
 async def swap_running() -> tuple[bool, list[dict]]:
@@ -17222,6 +20702,7 @@ async def swap_running() -> tuple[bool, list[dict]]:
         swap_up = r.status_code < 500
         if r.status_code == 200:
             data = r.json()
+            ready: set[str] = set()
             for m in (data.get("running") if isinstance(data, dict) else data) or []:
                 if not isinstance(m, dict):
                     continue
@@ -17229,9 +20710,17 @@ async def swap_running() -> tuple[bool, list[dict]]:
                 if not mid:
                     continue
                 rec = {"id": mid, "state": m.get("state") or "ready"}
-                if rec["state"] in ("ready", "starting"):
-                    rec.update(await upstream_props(str(mid)))
+                # Only a READY model is asked, and only once per load (see
+                # _props_seen): this runs every few seconds on every box, and
+                # a request to a model is what keeps llama-swap from ever
+                # unloading it. A model still starting cannot answer yet --
+                # asking held this route for the 4 s timeout every time -- and
+                # is read on the first poll that finds it ready.
+                if rec["state"] == "ready":
+                    ready.add(str(mid))
+                    rec.update(await resident_props(str(mid), _load_signature(m)))
                 running.append(rec)
+            _forget_props(ready)
             return swap_up, running
     except Exception:  # noqa: BLE001
         pass
@@ -18115,6 +21604,13 @@ async def api_model_load(request: Request,
                  if r.get("enabled", True)}
     if mid not in known:
         raise HTTPException(404, "not a model this box serves: " + mid[:64])
+    # A model only a fleet key may load here (fleet_key_cold_ok_models) is not
+    # loaded by hand while the box is not holding it: an admin is not a fleet
+    # key (user, 2026-11-22). To load it anyway, take it off the box's list in
+    # specs.json first -- which also stops fleet keys from reaching it.
+    why_cold, _wait = await local_fleet_key_cold_refusal(mid)
+    if why_cold:
+        raise HTTPException(409, why_cold)
     if _manual_load.get("status") == "loading":
         raise HTTPException(
             409, "already loading " + str(_manual_load.get("model"))
@@ -18183,6 +21679,11 @@ async def api_model_touch(request: Request,
     known = {str(r.get("id")) for r in load_models() if r.get("enabled", True)}
     if mid not in known:
         raise HTTPException(404, "not a model this box serves: " + mid[:64])
+    # As for /admin/api/models/load: a touch of a fleet-key-only model that is
+    # not resident here would load it (local_fleet_key_cold_refusal).
+    why_cold, _wait = await local_fleet_key_cold_refusal(mid)
+    if why_cold:
+        raise HTTPException(409, why_cold)
     started = time.time()
     ok, detail = await touch_upstream(mid)
     if not ok:
@@ -19112,7 +22613,7 @@ async def api_agents(
                             ("id", "key_id", "enabled", "name", "system_prompt",
                              "rules", "allowed_models", "force_model",
                              "param_overrides", "prefer_hosts", "exclude_hosts",
-                             "updated_at", "archived_at")},
+                             "lane", "updated_at", "archived_at")},
             }
             for r in rows
         ]
@@ -19196,6 +22697,14 @@ async def api_agents_put(
     overrides = p.get("param_overrides") or {}
     if not isinstance(overrides, dict):
         raise HTTPException(400, "param_overrides must be an object")
+    # The priority lane ('' | interactive | background), validated up front so a
+    # typo is a 400 rather than a key that silently runs in the wrong lane.
+    lane_new: str | None = None
+    if "lane" in p:
+        raw_lane = p.get("lane")
+        lane_new = "" if raw_lane is None else str(raw_lane).strip().lower()
+        if lane_new not in ("", LANE_INTERACTIVE, LANE_BACKGROUND):
+            raise HTTPException(400, "lane must be '', 'interactive' or 'background'")
     row = (
         int(bool(p.get("enabled", True))),
         str(p.get("name", "")).strip(),
@@ -19236,15 +22745,21 @@ async def api_agents_put(
         if "exclude_hosts" in p:
             db_exec("UPDATE agents SET exclude_hosts=? WHERE key_id=?",
                     (json.dumps(clean_host_list(p.get("exclude_hosts"))), key_id))
+        # lane follows the same rule, for the same reason: a rotation or an
+        # Agents-tab save that never mentions it must not move a key between
+        # lanes. It changes only when sent.
+        if lane_new is not None:
+            db_exec("UPDATE agents SET lane=? WHERE key_id=?", (lane_new, key_id))
     else:
         db_exec(
             "INSERT INTO agents(enabled,name,system_prompt,rules,allowed_models,"
             "force_model,param_overrides,updated_at,key_id,ctx_limit,"
-            "prefer_hosts,exclude_hosts) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "prefer_hosts,exclude_hosts,lane) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (*row, _norm_limit(p.get("ctx_limit")),
              json.dumps(clean_host_list(p.get("prefer_hosts"))),
-             json.dumps(clean_host_list(p.get("exclude_hosts")))),
+             json.dumps(clean_host_list(p.get("exclude_hosts"))),
+             lane_new or ""),
         )
     out = dict(db_query("SELECT * FROM agents WHERE key_id=?", (key_id,))[0])
     # Unknown host names are accepted (a box can be legitimately offline when
@@ -19553,7 +23068,12 @@ async def api_usage(
     no extra predicate at all, so this stays byte-identical to today for the
     hub's own dashboard, which never sends them."""
     hours = max(1, min(hours, 24 * 30))
-    since = "datetime('now','-" + str(hours) + " hours')"
+    # `ts` is written by now(): ISO 8601 with a "T" ("2026-11-21T09:15:00+00:00").
+    # The cutoff must be spelled the same way. datetime('now', ...) spells it
+    # with a space, and " " sorts below "T", so every row of the boundary
+    # DAY compared as newer than the cutoff: the window really began at
+    # 00:00 UTC of that day (hours=18 counted 506 rows where 43 were in it).
+    since = "strftime('%Y-%m-%dT%H:%M:%S','now','-" + str(hours) + " hours')"
     # Same trim/empty-drop/200-cap shape as `names` on /admin/api/keys.
     name_list = [n.strip() for n in key_names.split(",") if n.strip()][:200]
     want_public = public.strip().lower() in ("1", "true", "yes")
@@ -20027,6 +23547,9 @@ async def fleet_summary(admin: dict = Depends(require_admin)) -> dict:
 #   always_on    the owner's order among the always-on boxes (1 = first);
 #                doubles as the rank within a tier
 #   rank         same thing for boxes outside that set (apu-box-1 before apu-tablet-1)
+#   rank_after   a host name: seat this box directly behind that one in the
+#                routing order, whatever the dashboard saved (see
+#                _apply_rank_after; the hub's own row is always saved last)
 #   moe_spill_ok a GPU box that stays in the fast tier for a mixture-of-experts
 #                model whose experts overflow its cards (gpu-desktop-2: 48 GB of
 #                VRAM and 192 GB of RAM behind it)
@@ -20040,6 +23563,40 @@ async def fleet_summary(admin: dict = Depends(require_admin)) -> dict:
 #                win on raw specs (gpu-desktop-2 outranks everything on paper).
 #   tg_tps / pp_tps   decode and prompt-read tokens/sec to assume before any
 #                usage history exists (class defaults otherwise)
+#   resident_only  true: the hub never routes a model to this box (as a peer)
+#                unless that model is in its running set right now, or named
+#   cold_ok_models in this list -- for a box whose engine holds one model at a
+#                time (resident_only_policy; off unless set; specs.json
+#                {"apu-box-1": {"resident_only": false}} turns it off again)
+#   fleet_key_cold_ok_models  with resident_only on: models it may ALSO
+#                cold-load, but only for a request made with a fleet key (a
+#                live Fleet Pass row; fleet_key_cold_policy). Every other
+#                caller still sees the box guarded for them
+#   fleet_key_cold_min_interval_s  seconds between two such cold loads on
+#                that box (default 1800; 0 = no limit; enforced by the box
+#                itself, local_fleet_key_cold_refusal)
+#   resident_only_strict  with resident_only on: the box refuses EVERY request
+#                for a model it is not holding (not just the hub's routing, and
+#                not just the fleet-key list) unless the model is in
+#                cold_ok_models or the fleet-key rule lets it in -- a direct
+#                caller can no longer evict the resident model by naming
+#                another one (local_strict_resident_refusal; default off)
+#   lane_reserve_slots  decode slots of a model this box keeps free of
+#                BACKGROUND-lane requests (agents.lane / fleet_key_lane): a
+#                background request is taken only while the box is serving
+#                fewer than max(1, parallel - this) for that model, else 409
+#                lane_yield. The hub scores background work with the same rule
+#                and polls this box's real in-flight count (default 0: no
+#                reserve, nothing changes; see "priority lanes")
+#   lane_preempt_swap  literal true: on this llama-swap box an interactive
+#                request for a model that has to be swapped in stops the
+#                background jobs standing on the model that would be swapped
+#                out (lane_swap_opted_in; shipped on no box, a box opts in
+#                through its specs.json)
+#   ollama_default_ctx  the window this box's Ollama gives a tag whose manifest
+#                pins none (its OLLAMA_CONTEXT_LENGTH, or Ollama's 4096). The
+#                advertised window is capped at it. EVERY Ollama box needs it:
+#                without it the advertisement follows whatever runner is loaded
 #
 # And three the dashboards read for a node whose model runs on a device
 # attached to the box, not on the box itself:
@@ -20055,9 +23612,38 @@ DEFAULT_SPECS: dict[str, dict] = {
     # README.md "Known hardware notes"). The two models larger than the carve
     # spill into a 40 GiB GTT window; that spill is not VRAM and is
     # deliberately not counted here.
+    #
+    # resident_only (2026-11-22): its engine holds one model at a time (an
+    # exclusive llama-swap group) and that model -- Flash-Next, preloaded,
+    # ttl 0 -- has no other home, so the hub routes nothing else there unless
+    # it is already running (see resident_only_policy). Flash-Next itself is
+    # allow-listed so a request can bring it back after an engine restart --
+    # which also means a model loaded there by hand lasts only until the next
+    # routed Flash-Next request evicts it. To keep one longer, set
+    # cold_ok_models to [] in specs.json for the duration (README).
+    #
+    # fleet_key_cold_ok_models (user, 2026-11-22): the 27B is a fleet model
+    # again, here and nowhere else, ON DEMAND and for FLEET KEYS ONLY. A fleet
+    # key's request for it is the one thing that may swap Flash-Next out; the
+    # next Flash-Next request swaps it back. Each is a reload, and in between
+    # apu-box-1 holds no Flash-Next. Nothing happens until apu-box-1's own registry
+    # record for the 27B is enabled (it was disabled by hand on 2026-11-22):
+    # a box that does not serve a model is never a candidate for it. apu-box-1
+    # enforces the same rule on its OWN door too (local_fleet_key_cold_refusal:
+    # a direct caller, an admin load, a hub whose table is stale), and lets a
+    # fleet key cause the swap at most once per fleet_key_cold_min_interval_s.
     "apu-box-1":     {"ram_gb": 128, "vram_gb": 64, "mem_bw_gbs": 210, "gpu_tflops": 30,
                    "cpu": "Ryzen AI Max+ 395", "gpu": "Radeon 8060S (Vulkan)",
-                   "klass": "big", "rank": 1},
+                   "klass": "big", "rank": 1,
+                   "resident_only": True, "cold_ok_models": ["qwen3.8-flash-next"],
+                   "fleet_key_cold_ok_models": ["qwen3.8-27b"],
+                   "fleet_key_cold_min_interval_s": 1800,
+                   # 2026-12-10: the primary endpoint for the personal agents.
+                   # One of Flash-Next's two slots is kept for interactive work
+                   # (background-lane keys -- downstream-app, Fleet Pass when
+                   # fleet_key_lane says so -- get the other), and no direct
+                   # caller may evict it by naming another model.
+                   "lane_reserve_slots": 1, "resident_only_strict": True},
     # Fedora 44 since 2026-09-16 (hosts/apu-tablet-1/README.md): 128 GB fitted,
     # a 64 GB carve like apu-box-1's, the rest system RAM. The old figures here
     # (32 GB visible as DRAM, a 96 GB carve) described the retired Windows
@@ -20069,15 +23655,6 @@ DEFAULT_SPECS: dict[str, dict] = {
                    # sort key (reserved before queue length) otherwise sends
                    # both of apu-box-1's slots busy before this box gets a call.
                    "klass": "big", "rank": 2, "reserve": False},
-    # Same Z13 silicon as apu-tablet-1, 64 GB fitted, firmware carve of 32 GB.
-    # `ram_gb` is what Windows sees, as it is for apu-tablet-1. `vram_gb` is the
-    # pool a model may actually occupy: WDDM lends the GPU half the DRAM on top
-    # of the carve, so Vulkan offers 47.8 GiB and the node budgets 44 of it
-    # (LLMSTACK_CONTEXT_BUDGET_GIB). Ranked behind both -- it is the smallest
-    # of the three and the one with someone sitting in front of it.
-    "apu-tablet-2": {"ram_gb": 32, "vram_gb": 44, "mem_bw_gbs": 200, "gpu_tflops": 25,
-                  "cpu": "Ryzen AI Max+ 395", "gpu": "Radeon 8060S (32 GiB carve + WDDM)",
-                  "klass": "big", "rank": 3, "reserve": True},
     "gpu-desktop-2":  {"ram_gb": 192, "vram_gb": 48, "mem_bw_gbs": 936, "gpu_tflops": 71,
                    "cpu": "i9-14900", "gpu": "2× RTX 3090 (CUDA)",
                    "klass": "gpu", "moe_spill_ok": True, "tg_tps": 80, "pp_tps": 3000,
@@ -20088,20 +23665,8 @@ DEFAULT_SPECS: dict[str, dict] = {
     # this table costs the box its specs, its routing rank and its telemetry.
     "mac-laptop-1":     {"ram_gb": 64, "vram_gb": 56, "mem_bw_gbs": 330, "gpu_tflops": 21,
                    "cpu": "Apple M1 Max", "gpu": "32-core (Metal)", "klass": "gpu"},
-    # The Athena box since 2026-09-06: it keeps the persona model resident and
-    # runs the hub's memory model and embeddings, and a live-voice session
-    # withdraws it from routing entirely (hosts/gpu-laptop-1/README.md). For every
-    # other model it is classed `small` on purpose -- a gpu-class box holding
-    # a model in VRAM is tier 0 regardless of rank, which would put it ahead
-    # of server-1 and mac-desktop-1; as `small` it shares their tier and the fleet
-    # order (the dashboard's drag list, which sets rank) places it behind
-    # both, so it answers only when both are busy. ram_gb is the physical
-    # 22.7 GiB, not the 32 the sheet used to claim.
-    "gpu-laptop-1":   {"ram_gb": 22, "vram_gb": 8, "mem_bw_gbs": 224, "gpu_tflops": 18,
-                   "cpu": "Ryzen 9 6900HS", "gpu": "RX 6700S",
-                   "klass": "small", "always_on": 4},
     # A laptop that comes and goes. It was ranked behind gpu-laptop-1 in the GPU
-    # tier (gpu-laptop-1 has since left that tier, above) because with no rank
+    # tier (gpu-laptop-1 was sold 2026-12-02) because with no rank
     # at all it sorted FIRST there (an unranked box defaults to 0), so
     # whenever it was awake it took the 9B distill's traffic off the
     # always-on box -- and dropped it mid-day when the lid closed. `reserve`
@@ -20149,40 +23714,90 @@ DEFAULT_SPECS: dict[str, dict] = {
     "gpu-laptop-5": {"ram_gb": 32, "vram_gb": 24, "mem_bw_gbs": 896, "gpu_tflops": 32,
                    "cpu": "Core Ultra 9 290HX Plus", "gpu": "RTX 5090 Laptop 24 GB (CUDA)",
                    "klass": "gpu", "reserve": True},
-    # The smallest NVIDIA card in the fleet, in a GIGABYTE gpu-laptop-6 X16: an 8 GB
-    # RTX 5070 Laptop beside 32 GB of DRAM. It joined on 2026-10-11 as a
-    # reserve box: it is the laptop this repo is most often edited from, so
-    # somebody works at it, and `reserve` keeps it behind the machines nobody
-    # is sitting at. 8 GB holds a 9B distill whole and little else; the hub's
-    # fit check decides, and this box's `klass` stays gpu so a model that
-    # does fit is tier 0 on it. mem_bw_gbs is the card's (128-bit GDDR7 at
-    # 28 Gbps); gpu_tflops is the shader FP32 figure, on the same basis as
-    # gpu-laptop-3's 31 and gpu-laptop-4's 32.
-    "gpu-laptop-6":       {"ram_gb": 31, "vram_gb": 8, "mem_bw_gbs": 448, "gpu_tflops": 17,
-                   "cpu": "Ryzen AI 7 350", "gpu": "RTX 5070 Laptop 8 GB (CUDA)",
-                   "klass": "gpu", "reserve": True},
-    # A pocket-sized NPU appliance on a Windows PC's USB-C, joined
-    # 2026-10-14. The gateway runs on the PC and fronts the device's own
-    # OpenAI server, so `hw: spec` -- its live telemetry is the PC's. Memory
-    # as the device reports it, 32 GB on the SoC and 48 GB on the dNPU, so
-    # the 80 are never counted twice; 190 TOPS is INT8 (30 SoC + 160 dNPU),
-    # with no FP32 figure for gpu_tflops and no published bandwidth. tg/pp
-    # are measured. It serves one request at a time, and the PC's own agent
-    # thinks on it first: `reserve`, and peers.json `routed: false` since it
-    # joined.
+    # A pocket-sized NPU appliance. From 2026-10-14 to 2026-10-24 it was a
+    # peer, on BLACKBOX's USB-C, fronted by a gateway on that PC (so `hw:
+    # spec`: its live telemetry was the PC's). Since 2026-11-21 it hangs off
+    # server-1's USB-C and serves user's personal agents ONLY, through the
+    # npu-box-1 gate there (hosts/npu-box-1/gate); it is NOT a fleet peer and nothing
+    # routes to it. The row stays because the hub still holds the old
+    # Not-in-use `npu-box-1` entry (hosts/npu-box-1/README.md says why that is
+    # harmless). Memory as the device reports it, 32 GB on the SoC and 48 GB
+    # on the dNPU, so the 80 are never counted twice; 190 TOPS is INT8 (30 SoC
+    # + 160 dNPU), with no FP32 figure for gpu_tflops and no published
+    # bandwidth. tg/pp were measured then. One request at a time: `reserve`,
+    # and peers.json `routed: false` since it joined.
     "npu-box-1":      {"ram_gb": 32, "vram_gb": 48, "npu_tops": 190, "cpu_cores": 12,
                    "cpu": "12-core ARMv9.2", "gpu": "dNPU (48 GB) + G720",
                    "klass": "small", "reserve": True, "hw": "spec",
                    "tg_tps": 14, "pp_tps": 286},
+    # ollama_default_ctx (2026-12-10): the window this box's Ollama gives a
+    # request that states none, for a tag whose manifest pins none -- what the
+    # hub may advertise, since a prompt past it is refused (HTTP 400, then a
+    # ctx_too_long cooldown). A manifest `num_ctx` wins over it (mac-desktop-1's 9B is
+    # pinned at 32768). The gateway cannot read the Ollama service's own env:
+    # mini-pc-1 sets OLLAMA_CONTEXT_LENGTH=16384 (hosts/mini-pc-1/linux/05-gateway.sh),
+    # mac-desktop-1's daemon sets none (Ollama's 4096), and cpu-box-1's container sets
+    # only OLLAMA_NUM_PARALLEL and OLLAMA_HOST, so a /v1 request for a tag with
+    # no manifest pin gets 4096 there (gemma4:26b loaded at n_ctx 4096 for the
+    # hub on 2026-12-04; the 24576 the 9B once ran at was a native caller's own
+    # options.num_ctx, which the hub's /v1 requests do not send). Raise cpu-box-1's
+    # value only after OLLAMA_CONTEXT_LENGTH is set in its container (or the
+    # tags are pinned: hosts/mac-desktop-1/pin-ollama-ctx.sh). EVERY Ollama box needs
+    # this field: one without it advertises whatever runner happened to be
+    # loaded at the last sweep, and the estimate (262144) when none was.
     "mac-desktop-1":    {"ram_gb": 16, "vram_gb": 11, "mem_bw_gbs": 68, "gpu_tflops": 5,
                    "cpu": "Apple M1", "gpu": "8-core (Metal)",
-                   "klass": "small", "always_on": 3},
+                   "klass": "small", "always_on": 3, "ollama_default_ctx": 4096},
     "cpu-box-1":    {"ram_gb": 32, "vram_gb": 0, "mem_bw_gbs": 50, "gpu_tflops": 0,
-                   "cpu": "CPU only", "gpu": "", "klass": "fallback", "always_on": 5},
+                   "cpu": "CPU only", "gpu": "", "klass": "fallback", "always_on": 5,
+                   "ollama_default_ctx": 4096},
+    # blackbox (2026-10-24): the always-on Windows PC that runs the downstream app's
+    # discovery scraper, 32 GB of DDR4 since its upgrade (12 before) and no
+    # GPU worth the name (a 512 MB iGPU carve). It runs llama.cpp on six Zen 3
+    # cores behind llama-swap and keeps a STANDBY copy of every sub-40B model
+    # the fleet serves (hosts/blackbox/provision-models.ps1), so a model whose
+    # only warm home is asleep -- Lightning on the gaming boxes, Hemmingway-1
+    # on gpu-laptop-3/gpu-desktop-1, the 27B when mac-laptop-1 is away -- still has a route.
+    # `fallback` is the honest class (a 27B decodes at a few tok/s here) and
+    # `reserve` is the whole point of the box in THIS fleet: it is chosen
+    # only when every non-reserve candidate is saturated or cooling, and the
+    # preload loop never warms it, so it costs the fleet nothing until it is
+    # the last option. always_on 6 ranks it behind cpu-box-1 among the CPU
+    # boxes. mem_bw_gbs is dual-channel DDR4-3200. It is NOT npu-box-1: that row
+    # above is the accelerator that hung off this PC's USB-C until
+    # 2026-10-24 (on server-1's since 2026-11-21, for the personal agents
+    # only, not as a peer).
+    "blackbox":   {"ram_gb": 32, "vram_gb": 0, "mem_bw_gbs": 50, "gpu_tflops": 0,
+                   "cpu": "Ryzen 5 7430U", "gpu": "", "klass": "fallback",
+                   "always_on": 6, "reserve": True},
+    # autobot (joined 2026-12-10, LEFT THE FLEET 2026-12-19): an always-on
+    # Ryzen 3 4300U mini PC (four Zen 2 cores, four threads) that joined as a
+    # CPU-only worker: llama.cpp behind
+    # llama-swap, serving the 9B distill (qwen3.8-9b-distill) and nothing else,
+    # as the overflow for the downstream app's batch triage and evaluation. It has ONE
+    # 16 GB DDR4-2667 stick in a two-slot board (14.1 GB usable, no swap), so
+    # it cannot hold the 27B or Hemmingway-1 the way blackbox does, and its
+    # memory is a single channel: it is the slowest box in the fleet.
+    # `fallback` is the honest class and `reserve` keeps it behind every other
+    # box until all of them are saturated or cooling -- the last resort, as
+    # blackbox is, but a slower one. mem_bw_gbs is ONE channel of DDR4-2667
+    # (blackbox's is two of 3200). Its iGPU (a Vega 6 with a 1 GB carve) is not
+    # used. See hosts/autobot/README.md.
+    #
+    # The box left the fleet on 2026-12-19: user took it for his own Fedora
+    # development workstation, and it is no longer a hub peer or a downstream-app
+    # pool box (docs/core-cluster-runbook.md, step 23). The row stays, as the
+    # retired boxes' rows do (apu-tablet-1, mac-laptop-1, npu-box-1, mac-laptop-2): nothing
+    # routes to a host that is not a peer, and the row is what un-retiring it
+    # needs. cpu-box-1 took its place as the 9B's reserve box.
+    "autobot":    {"ram_gb": 16, "vram_gb": 0, "mem_bw_gbs": 17, "gpu_tflops": 0,
+                   "cpu": "Ryzen 3 4300U", "gpu": "", "klass": "fallback",
+                   "reserve": True},
     "server-1":   {"ram_gb": 18, "vram_gb": 0, "mem_bw_gbs": 40, "gpu_tflops": 4,
                    "cpu": "APU", "gpu": "680M", "klass": "small", "always_on": 2},
     "mini-pc-1":     {"ram_gb": 16, "vram_gb": 0, "mem_bw_gbs": 50, "gpu_tflops": 8,
-                   "cpu": "Ryzen 8845HS", "gpu": "780M", "klass": "small", "always_on": 4},
+                   "cpu": "Ryzen 8845HS", "gpu": "780M", "klass": "small", "always_on": 4,
+                   "ollama_default_ctx": 16384},
     # The M4 Air. A laptop that sleeps, so it is deliberately NOT in the
     # always-on order: it takes worker traffic behind every box that is, and
     # falls out of the ranking whenever the lid closes. `vram_gb` is the Metal
@@ -20191,8 +23806,41 @@ DEFAULT_SPECS: dict[str, dict] = {
     "mac-laptop-2":     {"ram_gb": 16, "vram_gb": 12, "mem_bw_gbs": 120, "gpu_tflops": 9,
                    "cpu": "Apple M4", "gpu": "10-core (Metal)", "klass": "small",
                    "reserve": True},
-    "hub":     {"ram_gb": 24, "vram_gb": 0, "mem_bw_gbs": 20, "gpu_tflops": 0,
-                   "cpu": "hub / control plane", "gpu": "", "role": "hub", "klass": "hub"},
+    # The hub (2026-12-20): a GMKtec K7 Plus, i7-13620H (six P-cores, ten
+    # threads of E-cores and hyper-threads), 24 GB DDR5-4800 in an uneven
+    # 8 + 16 pairing. Until cpu-box-1 was retired it only routed. Now it also
+    # serves the 9B itself (hosts/hub/engine/README.md): llama.cpp's CPU
+    # build, six threads pinned to the six P-core primary threads, one slot,
+    # niced and cgroup-capped so the router and its neighbours never feel it.
+    #
+    # `role: hub` stays -- hop-key trust, the preload loops and the fleet-hub
+    # flag read it. The ROUTING class is what changed: `hub` meant "last
+    # resort, serves nothing" (tier 6, below every box however slow). `small`
+    # makes it an ordinary candidate for the model it serves, and also gives
+    # a slow answer the slow classes' deadline (SLOW_CLASSES: 2.5 x the
+    # estimate + 120 s) instead of the GPU formula's 900 s cap -- a 150 s CPU
+    # prefill must not be cut off and the box cooled.
+    #
+    # rank_after: the dashboard's Configurations tab pins the hub's own row
+    # LAST in the saved order (order_key sorts self last), and that index is
+    # every box's rank. Without this the next save by anyone would put it
+    # behind mini-pc-1 and server-1. load_specs() re-seats it right behind the
+    # named box, whatever order was saved. mac-desktop-1 is the fast 9B box; the
+    # slow ones (mini-pc-1, blackbox) follow.
+    #
+    # tg_tps / pp_tps are STATED DOUBLE (decode) and 2.5x (prompt) on purpose:
+    # _est_wall() halves a spec decode rate and takes 0.4 of a spec prompt
+    # rate for a CPU-fit model until the usage log has a measured one, so
+    # 15 / 125 reads as 7.5 / 50 tok/s -- measured on this box with the
+    # engine's P-cores held to 2.6 GHz (hosts/hub/engine/bin/hub-engine-freq:
+    # b13550, six threads, Q4_K_M: 50 and 7.6 alone, 42 and 7.2 with the
+    # hyper-thread siblings busy; 66 and 8.1 at the stock clock, which the
+    # chassis cannot cool). Once the log has 200+ tokens of history those
+    # numbers replace them.
+    "hub":     {"ram_gb": 24, "vram_gb": 0, "mem_bw_gbs": 60, "gpu_tflops": 0,
+                   "cpu": "Core i7-13620H (hub; the 9B runs on six capped P-cores)",
+                   "gpu": "", "role": "hub", "klass": "small",
+                   "rank_after": "mac-desktop-1", "tg_tps": 15, "pp_tps": 125},
 }
 
 SPECS_PATH = Path(os.environ.get("LLMSTACK_SPECS", str(STATE / "specs.json")))
@@ -20279,8 +23927,47 @@ def load_specs() -> dict[str, dict]:
     for host, flag in (routing.get("reserve") or {}).items():
         if isinstance(host, str) and isinstance(flag, bool):
             specs.setdefault(host, {})["reserve"] = flag
+    _apply_rank_after(specs)
     _specs_cache.update(stamp=stamp, specs=specs, gen=_fleet_routing_gen)
     return specs
+
+
+def _effective_rank(spec: dict) -> int | None:
+    """The number host_tier() ranks a box by: `rank`, else `always_on`."""
+    raw = spec.get("rank")
+    if raw is None:
+        raw = spec.get("always_on")
+    try:
+        return int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _apply_rank_after(specs: dict[str, dict]) -> None:
+    """Seat every box with `rank_after: <host>` directly behind that box.
+
+    A box's rank is its index in the dashboard's saved order, and the
+    dashboard always saves the hub's own row last. A box that must sit in the
+    middle of the order therefore cannot be placed by a saved rank: the next
+    drag or save by anyone rewrites it. `rank_after` is applied AFTER the
+    dragged order, so the placement is a property of the spec sheet and
+    survives every save. The boxes that were behind the anchor move down one
+    place, so relative order everywhere else is untouched. An anchor with no
+    rank (or no row at all) leaves the box where it was."""
+    for host, spec in specs.items():
+        anchor = spec.get("rank_after")
+        if not isinstance(anchor, str) or anchor == host:
+            continue
+        base = _effective_rank(specs.get(anchor) or {})
+        if base is None:
+            continue
+        for other, o_spec in specs.items():
+            if other == host:
+                continue
+            r = _effective_rank(o_spec)
+            if r is not None and r > base:
+                o_spec["rank"] = r + 1
+        spec["rank"] = base + 1
 
 
 def snap_save(host: str, data: dict) -> None:
@@ -20513,9 +24200,17 @@ async def api_served_models(admin: dict = Depends(require_admin)) -> dict:
     same set for the same reason -- see _sanitize_public_host().)"""
     av = availability()
     if not av["available"]:
+        # Reserved for its local user, who may be running a private model of
+        # their own through a key minted here: the per-model counts name it,
+        # and a private id is never told to the hub (the cut below).
+        hidden = private_model_ids()
         return {"models": [], "running": [], "capacity": {}, "ctx": {},
                 "unavailable": av["reason"] or "reserved for its local user",
-                "private_count": 0}
+                "private_count": 0, "inflight": inflight_work(),
+                "inflight_background": inflight_background(),
+                "lane_preempt": lane_preempt_reported(),
+                "inflight_by_model": {k: v for k, v in serving_report().items()
+                                      if k not in hidden}}
     try:
         meta = await asyncio.wait_for(served_model_meta(), CTX_REPORT_BUDGET)
     except Exception:  # noqa: BLE001 -- telemetry, never worth failing the report
@@ -20524,11 +24219,19 @@ async def api_served_models(admin: dict = Depends(require_admin)) -> dict:
         engine = str(engine_info().get("kind") or "")
     except Exception:  # noqa: BLE001
         engine = ""
+    if resident_only_policy(HOST_NAME)[0]:
+        # The hub's resident-only guard judges this box by this answer, so it
+        # must not be up to 15 s old on top of the hub's own rebuild period.
+        # /running is llama-swap's own endpoint: reading it touches no model.
+        _running_cache["t"] = 0.0
     running = set(await upstream_running_ids())
+    leaving = set(_running_cache.get("leaving") or set()) & running
     # A tag that is resident is resident under its canonical id too.
     for canon, tag in (await upstream_alias_pairs()).items():
         if tag in running:
             running.add(canon)
+        if tag in leaving:
+            leaving.add(canon)
     ctx = await served_model_ctx()
     canonical = await served_canonical_map()
     # Cut every private name out of every field a peer would consume. This is
@@ -20542,6 +24245,9 @@ async def api_served_models(admin: dict = Depends(require_admin)) -> dict:
     return {
         "models": sorted(set(await served_model_ids()) - private),
         "running": sorted(running - private),
+        # The part of `running` llama-swap is stopping. Only the hub's
+        # resident-only guard reads it; absent on an older gateway.
+        "leaving": sorted(leaving - private),
         "capacity": {k: v for k, v in local_capacity().items() if k not in private},
         # The largest window this box will actually serve each model with.
         # A peer on an older gateway simply omits it, which the hub reads as
@@ -20567,6 +24273,68 @@ async def api_served_models(admin: dict = Depends(require_admin)) -> dict:
         # missing a model it expected can tell "the box has private records"
         # from "the box does not have this", without learning what they are.
         "private_count": len(private),
+        # What this box is doing right now, whoever asked it (the hub cannot
+        # see the requests clients send here directly): inference jobs in
+        # flight (the same count as /health), how many of them are background
+        # lane, and what the engine is serving per model. An older gateway
+        # omits all three, which the hub reads as "unknown".
+        "inflight": inflight_work(),
+        "inflight_background": inflight_background(),
+        "inflight_by_model": {k: v for k, v in serving_report().items()
+                              if k not in private},
+        # Whether this box stops background work for interactive requests
+        # (its own lane_preempt AND a lane reserve): the hub scores a request
+        # for it on this, not on the hub's own copy of the setting.
+        "lane_preempt": lane_preempt_reported(),
+    }
+
+
+def lanes_report() -> dict:
+    """The priority-lane state of this gateway for an operator, as part of
+    /admin/api/routes: the settings that drive it, per box how much it keeps in
+    reserve and how busy it is (what this gateway has sent it and what it
+    reports itself, split into background and the rest where it says so), what
+    this box is serving, and what preemption and busy fallbacks have done
+    lately."""
+    settings = get_public_settings()
+    hosts: dict[str, dict] = {}
+    names = {HOST_NAME} | {str(p.get("name")) for p in routeable_peers() if p.get("name")}
+    for name in sorted(names):
+        rec = peer_load(name) if name != HOST_NAME else None
+        row: dict[str, Any] = {
+            "reserve": lane_reserve_slots(name),
+            "inflight": int(_host_inflight(name)),
+            "sent_by_this_gateway": int(_inflight.get(name, 0)),
+            "sent_background": int(_inflight_bg.get(name, 0)),
+            "inflight_interactive": _host_interactive_inflight(name),
+            # Whether an interactive request there stops background work, by the
+            # box's own word (this box: its own setting) -- what scoring uses.
+            "preempts": _host_preempts(name),
+            "reported": ({"inflight": int(rec["inflight"]),
+                          "background": int(rec["background"]),
+                          "age_s": round(time.time() - float(rec["at"]), 1),
+                          "by_model": rec.get("by_model") or {}} if rec else None),
+        }
+        if name == HOST_NAME:
+            row["serving"] = serving_report()
+        hosts[name] = row
+    return {
+        "preempt": lane_preempt_enabled(),
+        "preempt_swap": lane_preempt_swap_enabled(),
+        # Whether THIS box acts on it at all: its spec opts in (specs.json
+        # {"<box>": {"lane_preempt_swap": true}}); none does as shipped.
+        "preempt_swap_box": lane_swap_opted_in(HOST_NAME),
+        "fleet_key_lane": settings.get("fleet_key_lane") or "interactive",
+        "retry_after_s": lane_retry_after_s(),
+        "queue_wait_s": lane_queue_wait_s(),
+        "hosts": hosts,
+        "preemptions": {"total": _preempt_total, "recent": list(_preemptions)},
+        "busy_fallbacks": {
+            "enabled": bool(settings.get("substitute_when_busy", True)),
+            "map": settings.get("busy_fallbacks") or {},
+            "substituted_total": _busy_fallback_total,
+            "recent": list(_busy_fallback_log),
+        },
     }
 
 
@@ -20624,12 +24392,42 @@ async def api_routes(admin: dict = Depends(require_admin)) -> dict:
         # The mirror image: one model, several names, so the boxes holding it
         # are never each other's alternatives.
         "split_models": split_models(),
+        # (host, model) pairs a resident-only box serves but is not offered
+        # for right now, each with why -- so a model a box has on disk and
+        # is absent for above is explained, not a mystery. Empty unless some
+        # box's spec turns `resident_only` on.
+        "resident_guard": resident_guard_report(),
+        # Priority lanes, the reserve, preemption and busy fallbacks: the
+        # settings, each box's load by lane, and what was done lately. The
+        # per-request view for one model and key is /admin/api/resolve.
+        "lanes": lanes_report(),
     }
+
+
+def _lane_load_view(hname: str, slots: int, lane: str) -> dict:
+    """The lane facts about one box for /admin/api/resolve: how its load splits
+    (None where the box reports no split) and whether a request in `lane` would
+    stop a background job there to take a slot."""
+    total = int(_host_inflight(hname))
+    if hname == HOST_NAME:
+        background: int | None = _inflight_bg.get(hname, 0)
+    else:
+        rec = peer_load(hname)
+        background = int(rec["background"]) if rec else None
+    interactive = _host_interactive_inflight(hname)
+    would = bool(
+        lane != LANE_BACKGROUND and lane_reserve_slots(hname) > 0
+        and _host_preempts(hname) and interactive is not None
+        and (background or 0) > 0 and total >= slots > interactive)
+    return {"inflight_interactive": interactive,
+            "inflight_background": background,
+            "would_preempt": would}
 
 
 @app.get("/admin/api/resolve")
 async def api_resolve(model: str, prompt_tokens: int = 0, gen_tokens: int = 256,
                       role: str = "primary", agent: int | None = None,
+                      no_fallback: bool = False,
                       admin: dict = Depends(require_admin)) -> dict:
     """Where a request for `model` would go right now, best first, with the
     inputs behind each rank -- the answer the /v1 proxy computes for a real
@@ -20643,24 +24441,61 @@ async def api_resolve(model: str, prompt_tokens: int = 0, gen_tokens: int = 256,
 
     agent, when given, is a key_id -- the same host policy the /v1 proxy
     would apply for that key's profile is applied here too, so the preview
-    never disagrees with live routing.
+    never disagrees with live routing. `host_policy` shows what that profile's
+    prefer_hosts/exclude_hosts did: the `excluded` boxes, and `refused` (with
+    the status, code and `why`) when exclude_hosts took out every box that
+    serves the model -- then `targets` is empty and the proxy answers 403
+    host_excluded before it asks anyone, not 404 "no host in the fleet serves".
 
     Each target also carries `loaded_est_s` (est_s scaled by how loaded the
     box already is -- the exact `est_s * (1 + inflight/slots)` term
     _score_host_model_pairs applies before ranking) and `demoted`: true for
     a free box the scorer would push behind the fastest saturated one under
     the overflow_max_slowdown rule, so a reader can see why a technically-
-    free box still sorted last without reproducing the scorer's own math."""
+    free box still sorted last without reproducing the scorer's own math.
+
+    Lanes, preemption and busy fallbacks, for the key in `agent`: the preview's
+    `lane`; per target the box's `reserve`, its `inflight` split into
+    `inflight_interactive` (null when the box does not report the split) and
+    `inflight_background`, `saturated` for that lane, and `would_preempt` --
+    true when a request in this lane would stop a background job there to take
+    its slot (lane_preempt on, the box keeps a reserve, every slot held, one of
+    them background). `lane_preempt` is the setting itself. `busy_fallback` is
+    the decision the proxy would make for this request right now (see
+    busy_fallback_decide): whether the model has an entry, whether every box
+    is full for the lane, which substitute would answer, and for every listed
+    substitute why it does or does not qualify. `no_fallback=1` previews a
+    request that sent X-Fleet-No-Fallback."""
     prompt_tokens = max(0, int(prompt_tokens))
     gen_tokens = max(0, int(gen_tokens))
     role = role if role in ("primary", "worker") else "primary"
-    ranked = await resolve_targets(model, role=role, prompt_tokens=prompt_tokens,
-                                   gen_tokens=gen_tokens, need_ctx=prompt_tokens + gen_tokens)
+    # The preview routes the way the proxy would for THAT key: a fleet key's id
+    # sees what fleet_key_cold_ok_models lets it cold-load, any other key (or
+    # none) does not.
+    try:
+        fleet_key = bool(agent) and public_key_for(int(agent)) is not None
+    except (TypeError, ValueError):
+        fleet_key = False
+    token = _FLEET_KEY_ROUTING.set(fleet_key)
+    # ...and in that key's lane, so `saturated` below is what the proxy would
+    # see for it: a background key finds a box with a lane reserve full sooner.
     agent_row = get_agent(int(agent)) if agent else None
-    if agent_row and len(ranked) > 1:
-        prefer, exclude = _agent_host_policy_lists(agent_row)
-        if prefer or exclude:
-            ranked = agent_host_policy(ranked, prefer, exclude)
+    lane_for = (key_lane({"id": int(agent)}, agent_row) if agent
+                else LANE_INTERACTIVE)
+    lane_token = _REQUEST_LANE.set(lane_for)
+    try:
+        ranked = await resolve_targets(model, role=role, prompt_tokens=prompt_tokens,
+                                       gen_tokens=gen_tokens,
+                                       need_ctx=prompt_tokens + gen_tokens)
+        cold = _fleet_key_cold_pairs() if fleet_key else {}
+        # The same read as the proxy's (agent_policy_targets), for a list of
+        # one as for many: a key that excludes the only box serving the model
+        # gets no target here, and the reason, as it gets a refusal there.
+        policy_prefer, policy_exclude = _agent_host_policy_lists(agent_row)
+        ranked, policy_dropped = agent_policy_targets(agent_row, ranked)
+    finally:
+        _FLEET_KEY_ROUTING.reset(token)
+        _REQUEST_LANE.reset(lane_token)
     running = _routes_cache.get("running", {})
     cap = _routes_cache.get("cap", {})
     meta_all = _routes_cache.get("meta", {})
@@ -20674,16 +24509,34 @@ async def api_resolve(model: str, prompt_tokens: int = 0, gen_tokens: int = 256,
         meta = meta_all.get((cand, fid)) or {}
         targets.append({
             "host": hname, "fleet_id": fid, "resident": resident,
-            "saturated": _host_saturated(cand, fid), "cooling": host_cooling(hname),
+            # Lane-aware: for a background key a box is full at
+            # max(1, slots - reserve) requests, not at slots.
+            "saturated": _host_saturated(cand, fid, lane=lane_for),
+            "cooling": host_cooling(hname),
             "reserved": host_reserved(hname), "tier": tier, "rank": rank,
             "ctx": host_model_ctx(cand, fid), "fit": str(meta.get("fit") or ""),
-            "inflight": int(_inflight.get(hname, 0)),
+            # The larger of what this hub sent the box and what the box says it
+            # is doing (direct callers included).
+            "inflight": int(_host_inflight(hname)),
             "slots": max(1, int(cap.get((cand, fid), 1))),
+            # The lane this preview was resolved in, and the decode slots the
+            # box keeps free of background work (spec lane_reserve_slots).
+            "lane": lane_for, "reserve": lane_reserve_slots(hname),
+            **_lane_load_view(hname, max(1, int(cap.get((cand, fid), 1))), lane_for),
+            # What a request in this lane waits behind: `inflight`, less the
+            # background work an interactive request would preempt (see
+            # _host_busy_for). The loaded estimate below is scaled by this.
+            "busy": int(_host_busy_for(hname, lane_for)),
             "est_s": round(_est_wall(cand, fid, resident, tps, pp, prompt_tokens, gen_tokens), 1),
             # Consecutive first-byte stalls this box is sitting out for (0 =
             # answering). Each doubles its cooldown -- see _stall_cooldown.
             "stalls": stall_streak(hname),
+            # True only in a fleet key's preview, for a target that key alone
+            # is routed to (a cold load on a resident-only box: see `cost`).
+            "fleet_key_cold": cand in cold.get(fid, ()),
         })
+        if targets[-1]["fleet_key_cold"]:
+            targets[-1]["cost"] = FLEET_KEY_COLD_COST
 
     # Recompute each target's LOADED estimate (the exact term the scorer
     # applies at ranking time) from fields already on the dict above, rather
@@ -20691,7 +24544,7 @@ async def api_resolve(model: str, prompt_tokens: int = 0, gen_tokens: int = 256,
     # (host, model) tuple type -- that return shape is shared by callers
     # (_host_policy, the FLEET_ROLES paths) which must not be disturbed.
     k = _overflow_max_slowdown()
-    loaded = [t["est_s"] * (1.0 + t["inflight"] / t["slots"]) for t in targets]
+    loaded = [t["est_s"] * (1.0 + t["busy"] / t["slots"]) for t in targets]
     best_sat = min((le for t, le in zip(targets, loaded) if t["saturated"]),
                    default=None)
     for t, le in zip(targets, loaded):
@@ -20699,8 +24552,63 @@ async def api_resolve(model: str, prompt_tokens: int = 0, gen_tokens: int = 256,
         t["demoted"] = (not t["saturated"] and best_sat is not None
                         and k > 0 and le > k * best_sat)
 
+    # What the proxy would do about busy_fallbacks for this request: the same
+    # decision, judged against the same (key-filtered, host-policy-ordered)
+    # targets. Needs the key: its model list and profile are half of what
+    # qualifies a substitute.
+    bf_view: dict[str, Any] = {"configured": bool(get_public_settings().get("busy_fallbacks"))}
+    key_row = None
+    if agent:
+        rows = db_query("SELECT * FROM api_keys WHERE id=?", (int(agent),))
+        key_row = rows[0] if rows else None
+    # The key's host policy and its verdict: refused when exclude_hosts took
+    # out EVERY box that serves the model (the proxy then answers 403
+    # host_excluded before it asks anyone), otherwise just which boxes it
+    # removed. Empty lists and refused false for a key with no policy.
+    refused = bool(policy_dropped) and not ranked
+    host_policy: dict[str, Any] = {
+        "prefer_hosts": policy_prefer, "exclude_hosts": policy_exclude,
+        "excluded": policy_dropped, "refused": refused,
+        "status": 403 if refused else None,
+        "code": HOST_EXCLUDED_CODE if refused else "",
+        "why": ("every box that currently serves it is on the key's exclude_hosts ("
+                + ", ".join(policy_dropped) + "); the proxy refuses before "
+                "sending anything" if refused else ""),
+    }
+    if refused:
+        # The proxy answers before it reaches busy_fallbacks, so no substitute
+        # is asked for: do not preview one.
+        if bf_view["configured"]:
+            bf_view["reason"] = ("the request is refused first (host_excluded), "
+                                 "so no substitute is asked")
+    elif key_row is not None and bf_view["configured"]:
+        kept = key_filter_targets(key_row, ranked)
+        lane_token = _REQUEST_LANE.set(lane_for)
+        try:
+            bf = await busy_fallback_decide(
+                key_row, agent_row, model, kept, prompt_tokens, gen_tokens,
+                no_fallback=bool(no_fallback), lane=lane_for,
+                ctx_limit=_norm_limit((agent_row or {}).get("ctx_limit")),
+                explain=True)
+        finally:
+            _REQUEST_LANE.reset(lane_token)
+        bf_view = {k: v for k, v in bf.items() if not k.startswith("_")}
+    elif bf_view["configured"]:
+        bf_view["reason"] = "give agent=<key id> to judge the key's own model list"
+
     return {"model": model, "role": role, "prompt_tokens": prompt_tokens,
-            "gen_tokens": gen_tokens, "served": bool(targets), "targets": targets,
+            "gen_tokens": gen_tokens, "lane": lane_for,
+            "lane_preempt": lane_preempt_enabled(),
+            "busy_fallback": bf_view,
+            "host_policy": host_policy,
+            "served": bool(targets), "targets": targets,
+            # Boxes that serve this model but the resident-only guard left out
+            # of `targets` (and why). Never a target: listed so a planner can
+            # tell "guarded" from "does not have it". Empty almost always.
+            "guarded": resident_guard_report(model),
+            # Whether the preview was for a fleet key (agent = a key id with a
+            # live Fleet Pass row): only then can a target be `fleet_key_cold`.
+            "fleet_key": fleet_key,
             "generated_at": now()}
 
 
@@ -20741,7 +24649,7 @@ def _class_holders() -> dict[str, list[dict]]:
     to a box that is not serving at the moment. Names
     are canonicalised the way role_pairs() does, and a class word a peer
     serves is skipped: it is a policy, not a model anyone holds."""
-    cands = _routes_cache.get("cands", {})
+    cands = _cands_by_name()  # every box that serves a name, guarded or not
     alias = _routes_cache.get("alias", {})
     meta = _routes_cache.get("meta", {})
     running = _routes_cache.get("running", {})
@@ -20841,7 +24749,7 @@ def _class_name_clash(name: str) -> str:
     checks = (
         (cat["by_public"], "a public catalogue id"),
         (cat["by_fleet"], "a fleet id the public catalogue claims"),
-        ({*_routes_cache.get("cands", {}), *_routes_cache.get("alias", {}).values()},
+        ({*_cands_by_name(), *_routes_cache.get("alias", {}).values()},
          "a model name or alias a box serves"),
         (known_model_ctx(), "a model a box served before it went quiet"),
         ({str(n).strip() for rec in load_models()
@@ -21078,7 +24986,8 @@ async def api_peers_put(request: Request, admin: dict = Depends(require_admin)) 
                 # cannot kill a box either. The one exception only ever makes
                 # a box LESS routable: a NEW peer may arrive `routed: false`,
                 # so a box can join Not in use without a moment of being
-                # routable first (hosts/npu-box-1/register-peer.sh).
+                # routable first (the npu-box-1's register-peer.sh relied on it,
+                # until that script was retired on 2026-11-22).
                 "routed": peer_routed(existing[name]) if name in existing
                           else p.get("routed") is not False,
             }
@@ -21140,6 +25049,14 @@ def _fleet_config_state() -> dict:
             "self": name == HOST_NAME,
             "klass": host_class(name),
             "reserve": bool(spec.get("reserve")),
+            "resident_only": resident_only_policy(name)[0],
+            "cold_ok_models": sorted(resident_only_policy(name)[1]),
+            # Cold-loaded there for a FLEET KEY only (see _route_cands), and
+            # what that costs the box's resident model.
+            "fleet_key_cold_ok_models": sorted(fleet_key_cold_policy(name)),
+            "fleet_key_cold_cost": FLEET_KEY_COLD_COST if fleet_key_cold_policy(name) else "",
+            "fleet_key_cold_min_interval_s": (fleet_key_cold_min_interval(name)
+                                              if fleet_key_cold_policy(name) else 0),
             "rank": rank,
             "routed": peer_routed(peer) if peer else True,
             "cpu": str(spec.get("cpu") or ""),

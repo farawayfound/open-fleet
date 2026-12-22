@@ -15,7 +15,7 @@
 #
 #   ./install.sh                     detect, plan, apply
 #   ./install.sh --dry-run           detect, plan, and say what apply WOULD do
-#   ./install.sh --host gpu-laptop-1     name the box explicitly
+#   ./install.sh --host apu-box-1       name the box explicitly
 #   ./install.sh -- detect           run any other fleetctl command instead
 #
 # Anything after `--` is passed to fleetctl verbatim.

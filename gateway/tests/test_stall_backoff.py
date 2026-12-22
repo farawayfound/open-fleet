@@ -51,6 +51,7 @@ def _isolate_state():
     gw._warm_on_load_state.clear()
     gw._warm_on_load_done.clear()
     gw._warm_on_load_runs.clear()
+    gw._warm_on_load_meta.clear()
     yield
     gw._routes_cache.clear()
     gw._routes_cache.update(routes)
@@ -63,6 +64,7 @@ def _isolate_state():
     gw._warm_on_load_state.clear()
     gw._warm_on_load_done.clear()
     gw._warm_on_load_runs.clear()
+    gw._warm_on_load_meta.clear()
 
 
 def _peers(names):
@@ -119,6 +121,51 @@ class TestAnswerDeadline:
         new = gw._answer_deadline(8000, 1024, True, stream=False, tps=23.0)
         assert old < 140
         assert new > 200
+
+    # ---- a box the fleet knows is slow (2026-10-25) ----------------------
+
+    def test_a_slow_box_gets_a_deadline_sized_by_its_own_estimate(self, monkeypatch):
+        monkeypatch.setattr(gw, "_ttfb_deadline", lambda p, r: 100.0)
+        # server-1's 680M on a dense 27B: the scorer says ~460 s for the whole
+        # answer. The GPU formula (100 + 1024/3 = 441 s) cut the box off with
+        # the letter half written; the deadline follows the estimate instead.
+        assert gw._answer_deadline(11000, 1024, True, stream=False, est_s=460.0, klass="small") \
+            == pytest.approx(460.0 * gw.SLOW_EST_FACTOR + gw.SLOW_EST_MARGIN)
+
+    def test_a_slow_class_may_pass_the_gpu_cap_but_not_the_slow_one(self, monkeypatch):
+        monkeypatch.setattr(gw, "_ttfb_deadline", lambda p, r: 100.0)
+        # cpu-box-1's CPU: ~1200 s estimated. 2.5x + margin is 3120 s -- past
+        # the 900 s a GPU box gets, inside the hour a CPU box gets.
+        d = gw._answer_deadline(11000, 1024, True, stream=False, est_s=1200.0, klass="fallback")
+        assert d == pytest.approx(1200.0 * gw.SLOW_EST_FACTOR + gw.SLOW_EST_MARGIN)
+        assert gw.ANSWER_DEADLINE_MAX < d < gw.ANSWER_DEADLINE_MAX_SLOW
+        # ...and an hour is where even a CPU box's deadline stops.
+        assert gw._answer_deadline(11000, 1024, True, stream=False, est_s=5000.0, klass="fallback") \
+            == gw.ANSWER_DEADLINE_MAX_SLOW
+
+    def test_a_gpu_class_box_is_untouched_whatever_its_estimate(self, monkeypatch):
+        monkeypatch.setattr(gw, "_ttfb_deadline", lambda p, r: 100.0)
+        # A fast card, the big box, a peer the sheet has not classed: the
+        # formula above, byte for byte -- a wrong estimate must not be able
+        # to hold a fast box's caller for an hour.
+        base = gw._answer_deadline(11000, 1024, True, stream=False)
+        for klass in ("gpu", "big", "hub", "unknown", None):
+            assert gw._answer_deadline(11000, 1024, True, stream=False, est_s=5000.0, klass=klass) == base
+
+    def test_an_estimate_never_shortens_the_deadline(self, monkeypatch):
+        monkeypatch.setattr(gw, "_ttfb_deadline", lambda p, r: 100.0)
+        base = gw._answer_deadline(5000, 1024, True, stream=False)
+        assert gw._answer_deadline(5000, 1024, True, stream=False, est_s=10.0, klass="small") == base
+        assert gw._answer_deadline(5000, 1024, True, stream=False, est_s=None, klass="small") == base
+        assert gw._answer_deadline(5000, 1024, True, stream=False, est_s="junk", klass="small") == base
+
+    def test_a_streamed_request_on_a_slow_box_waits_for_its_prompt_to_be_read(self, monkeypatch):
+        monkeypatch.setattr(gw, "_ttfb_deadline", lambda p, r: 100.0)
+        # Streamed: the estimate the proxy passes is the prompt-reading part
+        # alone (generation is guarded mid-stream); 700 s of prompt reading on
+        # a CPU still gets a deadline that covers it.
+        assert gw._answer_deadline(11000, 1024, True, stream=True, est_s=700.0, klass="fallback") \
+            == pytest.approx(700.0 * gw.SLOW_EST_FACTOR + gw.SLOW_EST_MARGIN)
 
 
 class TestProxyDeadline:
@@ -476,6 +523,92 @@ class TestWarmOnLoad:
         assert await gw._warm_on_load_tick() == []
         assert runs == ["m"]
 
+    async def test_a_ttl_model_is_warmed_on_arrival_but_never_refreshed(self, monkeypatch):
+        """blackbox, 2026-10-24..26: the refresh's own request restarted
+        llama-swap's 900 s idle clock every ~600 s, so a ttl'd 30B never
+        unloaded and was re-prefilled ~170 times. A ttl'd model is meant to
+        go when idle: the arrival warm-up runs, the refresh does not. A ttl-0
+        model beside it keeps its refresh."""
+        runs: list[str] = []
+        clock = {"t": 1_000_000.0}
+
+        async def _ready():
+            gw._warm_on_load_meta.clear()
+            gw._warm_on_load_meta.update({"big": {"ttl": 900, "embedding": False},
+                                          "pinned": {"ttl": 0, "embedding": False}})
+            return {"big", "pinned"}
+
+        async def _run(mid):
+            runs.append(mid)
+            gw._warm_on_load_done[mid] = clock["t"]
+            gw._host_last_used[gw.HOST_NAME] = clock["t"]
+            return True
+
+        monkeypatch.setattr(gw, "_ready_model_ids", _ready)
+        monkeypatch.setattr(gw, "_warm_on_load_run", _run)
+        monkeypatch.setattr(gw.time, "time", lambda: clock["t"])
+        monkeypatch.setattr(gw, "WARM_ON_LOAD_REFRESH_S", 600.0)
+        assert await gw._warm_on_load_tick() == ["big"]       # arrival; the box is now "just used"
+        clock["t"] += 61
+        assert await gw._warm_on_load_tick() == ["pinned"]    # the other arrival, once idle
+        for _ in range(5):
+            clock["t"] += 601
+            assert await gw._warm_on_load_tick() == ["pinned"]  # only the ttl-0 model is refreshed
+        assert runs.count("big") == 1
+
+    async def test_an_embedding_model_is_never_sent_a_chat_warm_up(self, monkeypatch):
+        """blackbox's persistent nomic-embed-text-v1.5 answered every warm-up
+        with HTTP 500: there is no chat completion to warm an embedder with."""
+        runs: list[str] = []
+
+        async def _ready():
+            gw._warm_on_load_meta.clear()
+            gw._warm_on_load_meta.update({"emb": {"ttl": 0, "embedding": True}})
+            return {"emb"}
+
+        async def _run(mid):
+            runs.append(mid)
+            return True
+
+        monkeypatch.setattr(gw, "_ready_model_ids", _ready)
+        monkeypatch.setattr(gw, "_warm_on_load_run", _run)
+        monkeypatch.setattr(gw, "WARM_ON_LOAD_REFRESH_S", 600.0)
+        assert await gw._warm_on_load_tick() == []
+        assert gw._warm_on_load_state["emb"]["status"] == "skipped"
+        assert await gw._warm_on_load_tick() == []
+        assert runs == []
+
+    async def test_running_carries_ttl_and_the_embedding_flag(self, monkeypatch):
+        """What llama-swap's /running actually says (blackbox, 2026-11-06):
+        each entry's ttl and launch cmd. A missing or junk ttl is unknown,
+        which keeps the old behaviour."""
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"running": [
+                    {"model": "emb", "state": "ready", "ttl": 0,
+                     "cmd": "llama-server.exe --model x.gguf --embedding --pooling mean"},
+                    {"model": "big", "state": "ready", "ttl": 900, "cmd": "llama-server --model y.gguf"},
+                    {"model": "odd", "state": "ready", "ttl": "soon"},
+                    {"model": "old", "state": "ready"},
+                ]}
+
+        class _Client:
+            async def get(self, path, timeout=None):
+                return _Resp()
+
+        monkeypatch.setattr(gw, "client", _Client())
+        assert await gw._ready_model_ids() == {"emb", "big", "odd", "old"}
+        assert gw._warm_on_load_meta["emb"] == {"ttl": 0, "embedding": True}
+        assert gw._warm_on_load_meta["big"] == {"ttl": 900, "embedding": False}
+        assert gw._warm_on_load_meta["odd"]["ttl"] is None
+        assert gw._warm_on_load_meta["old"]["ttl"] is None
+        assert gw._warm_skip_reason("big", refresh=True)
+        assert gw._warm_skip_reason("big", refresh=False) is None
+        assert gw._warm_skip_reason("odd", refresh=True) is None
+        assert gw._warm_skip_reason("emb", refresh=False)
+
     async def test_ready_ids_is_none_when_the_engine_cannot_be_asked(self, monkeypatch):
         class _Boom:
             async def get(self, path, timeout=None):
@@ -601,6 +734,7 @@ class TestWarmOnLoad:
         assert "ConnectError" in gw._warm_on_load_state["m"]["detail"]
         assert gw._inflight.get(gw.HOST_NAME, 0) == 0
 
+    @pytest.mark.usefixtures("no_systemd")
     def test_status_carries_the_report(self, client, admin_headers):
         gw._warm_on_load_state["m"] = {"model": "m", "at": "t", "status": "ok",
                                        "ms": 1234, "detail": ""}

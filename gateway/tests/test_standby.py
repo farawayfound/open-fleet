@@ -95,6 +95,7 @@ class TestOnlyTheHubSaysIt:
 
 
 # ---------------------------------------------------------------------------
+@pytest.mark.usefixtures("no_systemd")
 class TestWhatTheBoxHears:
     def test_a_box_that_was_never_told_anything_is_in_use(self, client):
         assert gw.box_standby() is False
@@ -318,6 +319,7 @@ class TestTheHubsPollIsCheapOnABoxThatIsNotInUse:
 
 
 # ---------------------------------------------------------------------------
+@pytest.mark.usefixtures("no_systemd")
 class TestWhatTheOwnerCanStillDoByHand:
     """"Leave it alone" binds the fleet, not the person whose machine it is."""
 

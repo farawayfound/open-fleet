@@ -170,8 +170,7 @@ class Engine(Step):
                 raise RuntimeError(
                     "engine.build_from_source is set, and building llama.cpp is "
                     "deliberately not automated here: it is a 20-minute compile "
-                    "whose flags are per-card. See hosts/apu-box-1/bootstrap/10-llamacpp.sh "
-                    "and hosts/gpu-laptop-1/bootstrap/10-llamacpp.sh.")
+                    "whose flags are per-card. See hosts/apu-box-1/bootstrap/10-llamacpp.sh.")
             else:
                 self._release_archive(ctx)
         if ctx.plan["engine"]["llama_swap"] and "llama-swap" in missing:

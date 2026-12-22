@@ -581,10 +581,13 @@ class TestPushShTargetsAreStable:
         assert '${2:-user@100.64.0.113}' in text
         assert '${2:-user@apu-box-1}' not in text
 
-    def test_zephyrus_defaults_to_its_tailnet_address(self, repo):
+    def test_no_default_is_a_bare_mdns_name(self, repo):
+        """gpu-laptop-1 was the second box this was written for; its case left
+        push.sh when the box was retired (2026-11-21). What the test was
+        about stays: no default target is an mDNS name."""
         text = self._text(repo)
-        assert '${2:-user@100.64.0.36}' in text
         assert '${2:-user@box.local}' not in text
+        assert ".local}" not in text
 
     def test_the_admin_token_path_is_not_a_dead_session_scratchpad(self, repo):
         text = self._text(repo)

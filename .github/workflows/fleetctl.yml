@@ -10,6 +10,11 @@ name: fleetctl
 # check() for real and applies nothing, and `apply --root` does the file half
 # inside a scratch directory.
 #
+# Where it runs: this file is the same in the private repository and in its public
+# mirror. In a private repository GitHub's machines cost money, so the Linux legs
+# run in throwaway Ubuntu VMs of our own (runner label `git-worker`) and there are
+# no others. In the public one GitHub's machines are free, and all three OSes run.
+#
 # What this would have caught, had it existed a day earlier:
 #   * a plan built on Windows writing `C:/Users/...` into a macOS host.yml
 #   * a home-directory fallback that only fired when the planning machine's
@@ -19,7 +24,9 @@ name: fleetctl
 #     no binaries in it
 
 on:
+  # Pushes count only on main: a PR branch already gets the pull_request run.
   push:
+    branches: [main]
     paths:
       - fleetctl/**
       - gateway/hw.py
@@ -51,12 +58,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Which machines: see the top of this file.
+        os: ${{ fromJSON(github.event.repository.private && '["git-worker"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         python: ["3.10", "3.12", "3.13"]
         exclude:
-          # One interpreter each off the two expensive runners; the Linux
-          # leg covers the version spread, and 3.10 is the floor that
-          # matters (the gateway's `X | None` syntax needs it).
+          # One interpreter each on macOS and Windows; the Linux leg covers
+          # the version spread, and 3.10 is the floor that matters (the
+          # gateway's `X | None` syntax needs it).
           - {os: macos-latest, python: "3.10"}
           - {os: macos-latest, python: "3.13"}
           - {os: windows-latest, python: "3.10"}
@@ -84,7 +92,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Same split as the unit job.
+        os: ${{ fromJSON(github.event.repository.private && '["git-worker"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     # bash on all three, including the Windows runner (which has it, from Git
     # for Windows). Without this the Windows leg gets pwsh, where a trailing
     # `\` is not a line continuation -- so a wrapped command becomes two
@@ -172,7 +181,7 @@ jobs:
   # so install.sh's bootstrap is under test, not assumed.
   distros:
     name: ${{ matrix.image }} (${{ matrix.family }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && 'git-worker' || 'ubuntu-latest' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -265,7 +274,7 @@ jobs:
   # only be found by deploying it.
   gateway:
     name: gateway tests
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && 'git-worker' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -280,7 +289,7 @@ jobs:
   # ---------------------------------------------------------------------
   shellcheck:
     name: shell + powershell syntax
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && 'git-worker' || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

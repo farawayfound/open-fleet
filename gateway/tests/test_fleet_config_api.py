@@ -77,8 +77,14 @@ class TestGetFleetConfig:
         assert r.status_code == 200
         body = r.json()
         assert set(body["hosts"]) == {"peer1", "peer2", gw.HOST_NAME}
+        # resident_only / cold_ok_models: added 2026-11-22 (the resident-only
+        # guard is a routing fact of the box, shown with its others), and the
+        # fleet-key cold list with its cost the same day.
         fields = {"name", "self", "klass", "reserve", "rank", "routed",
-                  "cpu", "gpu", "ram_gb", "vram_gb"}
+                  "cpu", "gpu", "ram_gb", "vram_gb",
+                  "resident_only", "cold_ok_models",
+                  "fleet_key_cold_ok_models", "fleet_key_cold_cost",
+                  "fleet_key_cold_min_interval_s"}
         for name, h in body["hosts"].items():
             assert set(h) == fields, name
             assert h["name"] == name

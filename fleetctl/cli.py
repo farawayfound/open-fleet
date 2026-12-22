@@ -432,7 +432,7 @@ def cmd_register(args) -> int:
     # a bearer request with a 302 to an SSO page; `mac-desktop-1.example.com`
     # answers 530, because nothing is behind it at all. The hub reads either
     # as the peer being unreachable and drops its models from the routing
-    # table. Only hub, apu-box-1 and gpu-laptop-1 serve one of these hostnames --
+    # table. Only hub and apu-box-1 serve one (gpu-laptop-1 did, until it was sold) of these hostnames --
     # every other box that advertised one was advertising somebody else's.
     #
     # A tailnet address has neither problem, and it is also the only name for

@@ -96,9 +96,32 @@ class TestWhatTheRepoSays:
     """host.yml is the source; the hub's list is a copy that drifted."""
 
     def test_every_box_has_a_tailnet_address(self, repo):
+        """Nine since 2026-11-21: the retired plans are parked (seven since
+        2026-12-02, when the three decommissioned boxes' plans were deleted),
+        and a parked plan is not something the hub's list is measured against.
+        Ten from 2026-12-10, when autobot joined, and nine again from
+        2026-12-19, when it left and its plan was parked. Eight from
+        2026-12-20, when cpu-box-1 was retired and its plan was parked."""
         want, problems = peers.desired(repo)
         assert problems == []
-        assert len(want) == 19
+        assert len(want) == 8
+        assert set(want) == {"hub", "apu-box-1", "server-1", "mac-desktop-1",
+                             "mini-pc-1", "blackbox", "gpu-desktop-1", "gpu-laptop-5"}
+
+    def test_a_retired_box_is_not_asked_for(self, repo):
+        """gpu-laptop-1 and mac-laptop-1 are both in the hub's list as it stood (LIVE)
+        and both parked now. Neither is in what the repo wants, so neither is
+        retargeted, re-registered or reported: the hub's entry for a retired
+        box is the operator's (Not in use), left exactly as it is."""
+        want, _ = peers.desired(repo)
+        assert not {"gpu-laptop-1", "mac-laptop-1", "gpu-laptop-6", "gpu-laptop-2", "gpu-laptop-3",
+                    "autobot", "cpu-box-1"} & set(want)
+        _, rows = peers.reconcile(LIVE, want, hub="hub")
+        by = {r["name"]: r["action"] for r in rows}
+        assert by["gpu-laptop-1"] == "foreign" and by["mac-laptop-1"] == "foreign"
+        # cpu-box-1 (retired 2026-12-20) is in LIVE as the hub still listed it, and
+        # is the operator's now: Not in use, neither corrected nor reported.
+        assert by["cpu-box-1"] == "foreign"
 
     def test_and_every_one_of_them_is_durable(self, repo):
         want, _ = peers.desired(repo)
@@ -120,12 +143,13 @@ class TestWhatTheRepoSays:
             seen[v["api_url"]] = name
         assert clash == []
 
-    @pytest.mark.parametrize("name", ["server-1", "cpu-box-1", "mini-pc-1", "mac-desktop-1"])
-    def test_the_four_boxes_with_no_tunnel_advertise_their_tailnet(self, repo, name):
-        """None of these four runs a cloudflared that serves the hostname it
-        used to advertise -- server-1 and mac-desktop-1 have no cloudflared binary at
-        all, and cpu-box-1's ingress serves example.org. mac-desktop-1's old
-        hostname answered 530."""
+    @pytest.mark.parametrize("name", ["server-1", "mini-pc-1", "mac-desktop-1"])
+    def test_the_boxes_with_no_tunnel_advertise_their_tailnet(self, repo, name):
+        """None of these runs a cloudflared that serves the hostname it used to
+        advertise -- mac-desktop-1 has no cloudflared binary at all (nor had server-1
+        until 2026-12-20, when it took over the website's tunnel, which serves
+        example.org and nothing else). mac-desktop-1's old hostname answered 530.
+        (cpu-box-1 was the fourth until it was retired on 2026-12-20.)"""
         want, _ = peers.desired(repo)
         assert peers.address_kind(want[name]["api_url"]) == peers.DURABLE
 
@@ -167,7 +191,10 @@ class TestReconcileCannotMakeItWorse:
         new = {r["name"] for r in rows if r["action"] == "unregistered"}
         # Present in hosts/ but absent from LIVE, and none of them appear in
         # the list to write -- fleetctl has no admin token to give them.
-        assert "gpu-laptop-2" in new and "apu-tablet-2" in new
+        # (gpu-laptop-2 and apu-tablet-2 were the two named here until they were
+        # retired on 2026-11-21; a parked plan is never "unregistered".)
+        assert "blackbox" in new and "gpu-laptop-5" in new
+        assert "gpu-laptop-2" not in new and "apu-tablet-2" not in new
         out, _ = peers.reconcile(LIVE, self.want(repo), hub="hub")
         assert new.isdisjoint({p["name"] for p in out})
 
@@ -186,9 +213,13 @@ class TestReconcileCannotMakeItWorse:
         # restored on its side.
         after = [{**p, "has_token": True} for p in out]
         _, rows = peers.reconcile(after, want, hub="hub")
-        assert [r["action"] for r in rows
-                if r["action"] != "unregistered"] == ["ok"] * len(after)
-        assert peers.brittle(rows) == []
+        # A retired box's entry (gpu-laptop-1, mac-laptop-1, cpu-box-1 in LIVE) is not the repo's to
+        # correct any more: it reads `foreign` on both passes, and its address
+        # is left as the hub holds it. Everything the repo still plans is ok.
+        mine = [r for r in rows if r["name"] in want and r["action"] != "unregistered"]
+        assert [r["action"] for r in mine] == ["ok"] * len(mine)
+        assert {r["name"] for r in rows if r["action"] == "foreign"} == {"gpu-laptop-1", "mac-laptop-1", "cpu-box-1"}
+        assert peers.brittle(mine) == []
 
 
 # --------------------------------------------------------------------------

@@ -445,3 +445,94 @@ class TestUnifiedPool:
         assert hw.unified_pool(None, 110 * GIB, 124 * GIB) is False
         assert hw.unified_pool(512 * 1024 ** 2, None, 124 * GIB) is False
         assert hw.unified_pool(512 * 1024 ** 2, 110 * GIB, None) is False
+
+
+class TestIntegratedBesideDiscrete:
+    """gpu-laptop-1, 2026-11-06: the Rembrandt APU's SMU stopped answering a
+    metrics-table request at 10:10:51 MST, the iGPU's resets failed, and the
+    box froze at 18:03:54 past the reach of its hardware watchdog. Every
+    gpu_busy_percent / hwmon read on that iGPU is such a request, and nothing
+    about an iGPU serving no model is worth one. So on a box with a discrete
+    amdgpu card the integrated one is never read -- and on a box with only an
+    APU (apu-box-1, server-1, cpu-box-1) nothing changes."""
+
+    def _tree(self, tmp_path, cards: dict[str, bool]) -> Path:
+        """cards: {name: discrete?}. A discrete card carries
+        mem_info_vram_vendor, the attribute amdgpu hides on an APU."""
+        drm = tmp_path / "drm"
+        for name, discrete in cards.items():
+            dev = drm / name / "device"
+            dev.mkdir(parents=True)
+            (dev / "gpu_busy_percent").write_text("0")
+            if discrete:
+                (dev / "mem_info_vram_vendor").write_text("samsung\n")
+        # a connector: no gpu_busy_percent, never a card
+        (drm / "card2-eDP-1" / "device").mkdir(parents=True)
+        return drm
+
+    def _recording_reads(self, monkeypatch):
+        seen: list[Path] = []
+
+        def _read_int(path: Path):
+            seen.append(path)
+            return {"mem_info_vram_total": 8_573_157_376}.get(path.name, 0)
+
+        monkeypatch.setattr(hw, "_read_int", _read_int)
+        monkeypatch.setattr(hw, "amdgpu_fdinfo_busy_percent", FakeFdinfo(None))
+        return seen
+
+    def test_zephyrus_reports_the_dgpu_and_never_reads_the_igpu(self, tmp_path, monkeypatch):
+        drm = self._tree(tmp_path, {"card1": True, "card2": False})
+        seen = self._recording_reads(monkeypatch)
+        cards = hw.amdgpu_stats(drm)
+        assert [c["card"] for c in cards] == ["card1"]
+        assert seen, "the dGPU must still be read"
+        assert not [p for p in seen if "card2" in p.parts], seen
+        assert hw.amdgpu_ignored_devices(drm) == {os.path.realpath(drm / "card2" / "device")}
+
+    def test_an_apu_only_box_is_untouched(self, tmp_path, monkeypatch):
+        drm = self._tree(tmp_path, {"card0": False})
+        self._recording_reads(monkeypatch)
+        assert [c["card"] for c in hw.amdgpu_stats(drm)] == ["card0"]
+        assert hw.amdgpu_ignored_devices(drm) == set()
+
+    def test_two_discrete_cards_are_both_kept(self, tmp_path, monkeypatch):
+        drm = self._tree(tmp_path, {"card0": True, "card1": True})
+        self._recording_reads(monkeypatch)
+        assert [c["card"] for c in hw.amdgpu_stats(drm)] == ["card0", "card1"]
+        assert hw.amdgpu_ignored_devices(drm) == set()
+
+    def test_no_vendor_anywhere_ignores_nothing(self, tmp_path, monkeypatch):
+        """A dGPU whose VBIOS names no vendor looks integrated; then nothing
+        is discrete and nothing is skipped -- the old behaviour, never a box
+        that reports no GPU at all."""
+        drm = self._tree(tmp_path, {"card1": False, "card2": False})
+        self._recording_reads(monkeypatch)
+        assert [c["card"] for c in hw.amdgpu_stats(drm)] == ["card1", "card2"]
+
+    def test_hwmon_walk_skips_the_ignored_chip_before_opening_it(self, tmp_path):
+        drm = self._tree(tmp_path, {"card1": True, "card2": False})
+        hwmon = tmp_path / "hwmon"
+        layout = {"hwmon4": ("amdgpu", drm / "card1" / "device", [("1", "edge", 52000)]),
+                  "hwmon5": ("amdgpu", drm / "card2" / "device", [("1", "edge", 48000)]),
+                  "hwmon6": ("k10temp", None, [("1", "Tctl", 50125)]),
+                  "hwmon3": ("nvme", None, [("1", "Composite", 33850), ("3", "", 0)])}
+        for name, (chip, target, sensors) in layout.items():
+            d = hwmon / name
+            d.mkdir(parents=True)
+            (d / "name").write_text(chip + "\n")
+            if target is not None:
+                try:
+                    os.symlink(target, d / "device", target_is_directory=True)
+                except (OSError, NotImplementedError) as exc:
+                    pytest.skip(f"cannot create symlinks here: {exc}")
+            for idx, label, milli in sensors:
+                (d / f"temp{idx}_input").write_text(str(milli))
+                if label:
+                    (d / f"temp{idx}_label").write_text(label + "\n")
+        # The skipped chip's sensor is a directory, not a file: opening it
+        # would raise, so the test fails if the walk ever reads it.
+        (hwmon / "hwmon5" / "temp1_input").unlink()
+        (hwmon / "hwmon5" / "temp1_input").mkdir()
+        temps = hw.hwmon_temps(hw.amdgpu_ignored_devices(drm), hwmon)
+        assert temps == {"amdgpu:edge": 52.0, "k10temp:Tctl": 50.125, "nvme:Composite": 33.85}

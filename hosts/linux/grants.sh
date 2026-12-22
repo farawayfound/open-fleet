@@ -10,7 +10,7 @@
 # llmstack-fleet is written ONLY by this script, always rewritten whole, so
 # it survives being re-run from a bootstrap AND from deploy-gateway.sh (which
 # now calls it on every gateway deploy -- that is how a box that was missing
-# this grant entirely, e.g. gpu-laptop-1, gets it fixed without
+# this grant entirely, e.g. one provisioned before this grant existed, gets it fixed without
 # waiting for a full re-provision).
 #
 # Idempotent: safe to run any number of times: the sudoers file is fully
@@ -82,6 +82,9 @@ EOF
 # The voice node's Pause and Resume on the dashboard (gateway/app.py
 # api_voice_pause / api_voice_resume), and only on a box that carries it --
 # the node AND its guard: apu-box-1 keeps a retired, disabled llm-voice.service.
+# No current box carries both units (gpu-laptop-1, then gpu-laptop-6, did; both were
+# decommissioned 2026-12-02), so this block is dormant generic support that
+# only fires if a voice node is set up again.
 if [[ -f /etc/systemd/system/llm-voice.service && -f /etc/systemd/system/gpu-laptop-1-voice-guard.service ]]; then
   cat >>"$SUDOERS_FILE" <<EOF
 $SVC_USER ALL=(root) NOPASSWD: /usr/bin/systemctl stop llm-voice.service, /usr/bin/systemctl start llm-voice.service

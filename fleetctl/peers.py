@@ -22,7 +22,7 @@ resolved to a machine that was no longer there.
 
 `deploy-gateway.sh` was fixed for that. The hub's peer list was not: it was
 still addressing seven of thirteen peers by bare name or by a LAN lease when
-this module was written, including `gpu-laptop-1` at a `192.168.0.x` lease -- an
+this module was written, including `gpu-laptop-1` (since sold) at a `192.168.0.x` lease -- an
 address from the very lease pool that cut moved. They kept working only
 because the hub happens to share a LAN with them.
 
@@ -114,6 +114,11 @@ def desired(repo: Path) -> tuple[dict[str, dict], list[str]]:
         doc = hostfile.load(path)
         net = doc.get("network") or {}
         name = (doc.get("host") or {}).get("name") or path.parent.name
+        # A parked plan (host.parked) is a box that is nowhere right now; the
+        # hub's own entry for it, if any, is left exactly as the operator
+        # keeps it (Not in use), neither corrected nor reported.
+        if (doc.get("host") or {}).get("parked"):
+            continue
         ip = net.get("tailnet_ip")
         if not ip:
             problems.append(f"{name}: no network.tailnet_ip in {path}")

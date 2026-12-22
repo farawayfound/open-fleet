@@ -174,3 +174,43 @@ class TestKeysNamesFilter:
         assert client.get(
             KEYS, headers=admin_headers, params={"names": ""}
         ).json()["total"] == 2
+
+
+class TestUsageWindow:
+    """`hours` is a real rolling window. The cutoff used to be SQLite's
+    datetime('now', ...), spelled with a space, compared as text against
+    `ts`, which now() writes with a "T": every row of the boundary DAY sorted
+    as newer than the cutoff, so the window really began at 00:00 UTC of
+    that day (hours=18 on the live hub counted 506 rows where 43 were in
+    it)."""
+
+    def _at(self, key: dict, when) -> None:
+        _usage(key)
+        gw.db_exec("UPDATE usage SET ts=? WHERE id=(SELECT MAX(id) FROM usage)",
+                   (when.isoformat(timespec="seconds"),))
+
+    def test_a_row_earlier_on_the_boundary_day_is_outside_the_window(
+            self, client, admin_headers):
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        # A window whose cutoff is not in the first two minutes of a UTC day,
+        # so a row can sit on the cutoff's date but before it.
+        for hours in (2, 3):
+            cutoff = now - timedelta(hours=hours)
+            early = cutoff.replace(hour=0, minute=0, second=1, microsecond=0)
+            if cutoff - early > timedelta(minutes=2):
+                break
+        a = _mint("window-key")
+        self._at(a, now - timedelta(minutes=30))          # inside
+        self._at(a, cutoff + timedelta(minutes=1))         # inside, just
+        self._at(a, cutoff - timedelta(minutes=1))         # outside, same day
+        self._at(a, early)                                 # outside, same day
+        self._at(a, now - timedelta(days=3))               # outside
+        body = client.get(USAGE, headers=admin_headers,
+                          params={"hours": hours}).json()
+        assert body["totals"]["reqs"] == 2
+        assert sum(r["reqs"] for r in body["by_model"]) == 2
+        assert sum(r["reqs"] for r in body["by_key"]) == 2
+        assert sum(r["reqs"] for r in body["series"]) == 2
+        # The request log is not windowed (it pages the live rows).
+        assert body["recent_total"] == 5

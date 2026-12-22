@@ -136,10 +136,16 @@ class TestModelPutValidatesPathFields:
         assert r.status_code == 400
         assert "cache_type_k" in r.json()["detail"]
 
-    def test_an_ordinary_record_is_still_accepted(self, client, admin_headers):
+    def test_an_ordinary_record_is_still_accepted(self, client, admin_headers, monkeypatch):
+        # A saved model list restarts the engine; here that is a recorded call,
+        # not `sudo systemctl restart llama-swap` on the machine running the suite.
+        restarts: list[tuple[str, str]] = []
+        monkeypatch.setattr(gw, "service_control",
+                            lambda action, unit: restarts.append((action, unit)) or (0, "ok"))
         r = client.put("/admin/api/models", headers=admin_headers,
                        json={"models": [self.REC]})
         assert r.status_code == 200, r.text
+        assert restarts == [("restart", "llama-swap")]
 
 
 class TestRenderSwapConfigSkipsUnsafeRecords:
