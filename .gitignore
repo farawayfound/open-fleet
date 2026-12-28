@@ -7,3 +7,9 @@ secrets/
 peers.json
 tunnel.token
 data/
+# the Android app's Kotlin `data` packages are source, not state
+!apps/herdr-android/**/data/
+# the observability stack's generated state: secrets, per-node ingest keys, local env
+**/.env
+**/.secrets/
+**/agent-output*.env

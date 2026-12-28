@@ -9,20 +9,20 @@ The counting, taken off the real scripts:
 
   SHAPE           boxes                       supervisor      env file
   linux-systemd   apu-box-1 hub cpu-box-1       systemd units   /etc/llmstack/
-                  mini-pc-1 server-1 gpu-laptop-1                  gateway.env
+                  mini-pc-1 `server-2`                           gateway.env
   macos-cron      mac-desktop mac-laptop-2 mac-laptop-1      crontab lines   ~/llmstack/
                                               (@reboot + a    gateway.env
                                               5-minute
                                               keepalive)
-  windows-        apu-tablet-1 apu-tablet-2        SYSTEM          C:\\llmstack\\
+  windows-        apu-tablet-1                  SYSTEM          C:\\llmstack\\
   schtasks        gpu-desktop-2 gpu-laptop-2 gpu-desktop-1     scheduled       gateway.env.cmd
                                               tasks
 
   ENGINE      boxes                                     upstream
-  llama.cpp   apu-box-1 apu-tablet-1 apu-tablet-2 mac-laptop-2        127.0.0.1:8081
-  (+swap)     mac-laptop-1 gpu-desktop-1 gpu-laptop-1                     (llama-swap)
+  llama.cpp   apu-box-1 apu-tablet-1 mac-laptop-2                  127.0.0.1:8081
+  (+swap)     mac-laptop-1 `server-2` gpu-desktop-1                     (llama-swap)
   ollama      mac-desktop cpu-box-1 mini-pc-1 gpu-desktop-2      127.0.0.1:11434
-              gpu-laptop-2 server-1
+              gpu-laptop-2
   none        hub                                    8081, where nothing
                                                         listens -- so an
                                                         unroutable model
@@ -252,6 +252,39 @@ LLAMA_SWAP_ASSETS: dict[tuple[str, str], str] = {
     ("windows", "ARM64"): "windows_arm64",
 }
 
+# The Elastic Agent tarball for a box, keyed the way LLAMA_SWAP_ASSETS is but
+# with the arch taken from the PLAN (uname -m on Linux: x86_64 / aarch64), not
+# from facts -- engine.py reads it the same way. Linux only in v1: the macOS and
+# Windows installs are unverified (service names, MAX_PATH on the zip, a
+# system-domain launchd daemon under cron), so those families have no entry
+# and the observability step reports BLOCKED for them rather than guessing.
+# Elastic names the arm64 build "arm64" where the kernel says "aarch64".
+ELASTIC_AGENT_ASSETS: dict[tuple[str, str], str] = {
+    ("linux", "x86_64"): "linux-x86_64.tar.gz",
+    ("linux", "aarch64"): "linux-arm64.tar.gz",
+}
+ELASTIC_AGENT_URL = ("https://artifacts.elastic.co/downloads/beats/elastic-agent/"
+                     "elastic-agent-{version}-{asset}")
+
+
+def elastic_agent_asset(family: str, arch: str | None) -> str | None:
+    """The tarball suffix for this box, or None where v1 installs nothing
+    (any other family, any other arch, an arch the plan never learned)."""
+    return ELASTIC_AGENT_ASSETS.get((family, arch or ""))
+
+
+# The gateway's opt-in request log (LLMSTACK_ACCESS_LOG): one ECS-shaped JSON
+# line per metered request. The envfile step names the path and the
+# observability step's filestream input reads it, so the two cannot be allowed
+# to spell it differently -- a typo here is a log nobody ships and nothing
+# reports. Beside the database, in state, because that is the one directory
+# the gateway's service account is already allowed to write.
+ACCESS_LOG_NAME = "access.ndjson"
+
+
+def access_log_path(family: str, state: str) -> str:
+    return join(family, state, ACCESS_LOG_NAME)
+
 
 def llama_asset(family: str, backend: str, arch: str) -> str | None:
     """The release-asset pattern for this box, or None if upstream publishes
@@ -263,7 +296,7 @@ def llama_asset(family: str, backend: str, arch: str) -> str | None:
 # packages, by family rather than by distro
 # --------------------------------------------------------------------------
 # The build-from-source list is only needed where llama.cpp is compiled
-# (apu-box-1 and gpu-laptop-1 do; every other box takes a release binary), so it is
+# (apu-box-1 does, and gpu-laptop-1 did; every other box takes a release binary), so it is
 # kept apart -- a box that only runs the gateway should not be made to
 # install a C++ toolchain to get there.
 BASE_PACKAGES: dict[str, tuple[str, ...]] = {
@@ -279,12 +312,29 @@ BASE_PACKAGES: dict[str, tuple[str, ...]] = {
     "windows": (),
 }
 
+# What a PREBUILT llama.cpp needs at run time and a fresh server install does
+# not have. The release archives link the OpenMP runtime dynamically, and a
+# minimal Ubuntu server ships without it: llama-server then dies on start with
+# "libgomp.so.1: cannot open shared object file", llama-swap answers 500 for
+# every model, and the gateway's own verification of a newly registered model
+# reports "engine refused the load" (autobot, 2026-12-10: the first Linux box
+# provisioned from the prebuilt CPU archive rather than a source build). A box
+# that builds from source gets it with the compiler (BUILD_PACKAGES), and
+# Ollama carries its own, so this is added for a prebuilt llama.cpp only --
+# see steps/system.py Packages._wanted.
+ENGINE_RUNTIME_PACKAGES: dict[str, tuple[str, ...]] = {
+    "apt": ("libgomp1",),
+    "dnf": ("libgomp",),
+    "pacman": ("gcc-libs",),
+    "zypper": ("libgomp1",),
+}
+
 BUILD_PACKAGES: dict[str, tuple[str, ...]] = {
     # `spirv-headers-devel glslang` on the dnf side is not padding: llama.cpp's
     # Vulkan backend does find_package(SPIRV-Headers) and wants
     # glslangValidator beside glslc, and without them the cmake configure step
     # fails AFTER it has already reported "Found Vulkan" -- which reads as a
-    # Vulkan problem and is not. See hosts/gpu-laptop-1/bootstrap/00-base.sh.
+    # Vulkan problem and is not. See hosts/apu-box-1/bootstrap/00-base.sh.
     "apt": ("git", "cmake", "ninja-build", "g++", "pkg-config", "libcurl4-openssl-dev",
             "libssl-dev", "libvulkan-dev", "vulkan-tools", "glslc",
             "spirv-tools", "glslang-tools", "mesa-vulkan-drivers"),

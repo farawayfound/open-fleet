@@ -244,7 +244,11 @@ class TestApiGpuSet:
 # ---------------------------------------------------------------------------
 
 class TestReboot:
-    def test_reboot_info_endpoint_and_missing_confirm_400(self, client, admin_headers):
+    def test_reboot_info_endpoint_and_missing_confirm_400(self, client, admin_headers,
+                                                          monkeypatch):
+        # reboot_support asks `sudo -n -l systemctl reboot` on Linux; the answer
+        # is faked here, not read from the machine running the suite.
+        monkeypatch.setattr(gw, "sudo_allows", lambda *cmd: False)
         r = client.get("/admin/api/reboot", headers=admin_headers)
         assert r.status_code == 200
         body = r.json()
@@ -428,14 +432,32 @@ class TestPlanWarmAndBetterHost:
         # (tier 1, 'big') should be able to beat.
         return gw.host_tier("server-1", "fidA", "primary")[0]
 
-    def test_warm_better_host_returns_ai_max(self, fake_fleet):
+    @staticmethod
+    def _unguard_ai_max(monkeypatch):
+        """These tests are about the planner's own rules, written with apu-box-1
+        as the big box it may provision onto. Since 2026-11-22 the shipped
+        spec makes apu-box-1 resident-only, which refuses that outright (pinned
+        below); take the guard out of the way so each rule is still tested
+        on its own rather than passing because of the guard."""
+        monkeypatch.setattr(gw, "resident_guard_blocks_host", lambda host, fids: False)
+
+    def test_warm_better_host_returns_ai_max(self, fake_fleet, monkeypatch):
+        self._unguard_ai_max(monkeypatch)
         current_tier = self._set_ubserver_serving_fida()
         better = gw._warm_better_host(current_tier, ["fidA"], "primary", set())
         assert better is not None
         assert better["host"] == "apu-box-1"
 
-    def test_warm_better_host_none_variants(self, fake_fleet):
+    def test_the_shipped_resident_only_ai_max_is_never_provisioned_onto(self, fake_fleet):
+        """Registering a model on apu-box-1 and loading it is the swap its
+        resident-only spec exists to prevent: Flash-Next would be evicted."""
         current_tier = self._set_ubserver_serving_fida()
+        assert gw._warm_better_host(current_tier, ["fidA"], "primary", set()) is None
+
+    def test_warm_better_host_none_variants(self, fake_fleet, monkeypatch):
+        self._unguard_ai_max(monkeypatch)
+        current_tier = self._set_ubserver_serving_fida()
+        assert gw._warm_better_host(current_tier, ["fidA"], "primary", set()) is not None
 
         # apu-box-1 has a request in flight -- left alone rather than restarted.
         gw._inflight["apu-box-1"] = 1

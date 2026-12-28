@@ -5,7 +5,7 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File install-engine.ps1 -Backend vulkan
 #   powershell -NoProfile -ExecutionPolicy Bypass -File install-engine.ps1 -Backend cuda
 #
-# This is the engine half of hosts/apu-tablet-2/install.ps1, split out so the two
+# This is the engine half of apu-tablet-2's install.ps1 (decommissioned 2026-12-02), split out so the two
 # "telemetry + staging" boxes -- apu-tablet-1 (Strix Halo, Vulkan) and gpu-desktop-2
 # (2x RTX 3090, CUDA) -- can be promoted to inference peers without a full
 # reinstall. Everything the gateway half already set up (python, venv, the

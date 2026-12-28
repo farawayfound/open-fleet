@@ -48,4 +48,4 @@ llama-swap config and **restarts llama-swap**, which relaunches whatever was loa
 even when the saved change (an alias, a ttl) does not alter the launch command.
 A box mid-batch loses its in-flight requests; `preload`/`persistent` models come
 back on their own, anything else reloads on its next request. Seen 2026-08-29
-aliasing gpu-laptop-1's `qwen3.8-9B` as `qwen3.8-9b-distill` while it was serving.
+aliasing gpu-laptop-1's (since sold) `qwen3.8-9B` as `qwen3.8-9b-distill` while it was serving.

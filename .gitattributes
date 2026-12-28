@@ -45,3 +45,9 @@
 *.zip  binary
 *.woff  binary
 *.woff2 binary
+# The Android client (apps/herdr-android, 2026-11): the Gradle wrapper jar
+# and the checked-in debug signing keystore.
+*.jar  binary
+*.keystore binary
+# numpy's archive: a zip of arrays, where a 0x0D is data like in any other.
+*.npz  binary

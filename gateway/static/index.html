@@ -945,7 +945,7 @@ POST /v1/batches/&lt;id&gt;/cancel</pre>
     <div class="spacer"></div>
     <div class="row">
       <div class="field" style="flex:1;min-width:240px"><label class="f">prefer hosts (first wins)</label>
-        <input id="ag_prefer_hosts" data-help="prefer/exclude hosts" placeholder="gpu-laptop-1"></div>
+        <input id="ag_prefer_hosts" data-help="prefer/exclude hosts" placeholder="mac-desktop-1"></div>
       <div class="field" style="flex:1;min-width:240px"><label class="f">never use</label>
         <input id="ag_exclude_hosts" data-help="prefer/exclude hosts" placeholder="mac-laptop-1, apu-box-1"></div>
     </div>
@@ -1771,6 +1771,11 @@ function cfgRow(name, idx) {
     <span class="cname">${esc(name)}</span>
     <span class="pill dim">${esc(h.klass || "?")}</span>
     ${h.reserve ? '<span class="pill dim">reserve</span>' : ""}
+    ${h.resident_only ? `<span class="pill dim" title="spec resident_only: routed only models it is already running${
+      (h.cold_ok_models || []).length ? " (or " + esc(h.cold_ok_models.join(", ")) + ")" : ""}${
+      (h.fleet_key_cold_ok_models || []).length ? "; for fleet keys only, also " + esc(h.fleet_key_cold_ok_models.join(", "))
+        + " (" + esc(h.fleet_key_cold_cost || "") + "; at most once every "
+        + esc(String(h.fleet_key_cold_min_interval_s || 0)) + " s)" : ""}">resident only</span>` : ""}
     ${h.self ? '<span class="pill dim">this box — always last</span>' : ""}
     <span class="grow"></span>${dot}
   </div>`;
@@ -2476,6 +2481,25 @@ async function loadRoutes() {
           : ""}</td>
     </tr>`).join("")
     : `<tr><td class="muted">no models served anywhere in the fleet yet</td></tr>`;
+  // A resident-only box (spec `resident_only`) is offered only the models it
+  // is holding right now, so a model it has on disk can be missing above.
+  // Say which, per box, rather than leave it to be wondered about.
+  const held = {}, onDemand = {};
+  for (const g of r.resident_guard || []) {
+    const into = g.fleet_key_cold_ok ? onDemand : held;
+    (into[g.host] = into[g.host] || []).push(g.model);
+  }
+  const heldRows = Object.keys(held).sort().map(h => `<tr>
+      <td class="mono">${esc(h)} <span class="pill mid" title="spec resident_only: the hub routes a model here only while it is already running there">resident only</span></td>
+      <td class="muted" style="font-size:12px">not routed here until loaded:
+        <span class="mono">${held[h].sort().map(esc).join(", ")}</span></td>
+    </tr>`).join("") + Object.keys(onDemand).sort().map(h => `<tr>
+      <td class="mono">${esc(h)} <span class="pill mid" title="spec fleet_key_cold_ok_models">fleet keys only</span></td>
+      <td class="muted" style="font-size:12px">cold-loaded here for a fleet key's request:
+        <span class="mono">${onDemand[h].sort().map(esc).join(", ")}</span>
+        -- each load evicts the resident model until the next request for it brings it back (a reload each way)</td>
+    </tr>`).join("");
+  if (heldRows) $("#routetab tbody").innerHTML += heldRows;
   renderAliasConflicts(r.alias_conflicts || [], r.split_models || []);
   loadRoles();
 }
@@ -2702,8 +2726,9 @@ async function svcAction(a, u) {
   catch (e) { toast(e.message, true); }
 }
 
-// The voice node (gpu-laptop-1's llm-voice): shown under Services on a box that
-// carries it, with Pause and Resume. A pause holds through reboots and
+// The voice node (llm-voice): dormant -- no current box carries it (gpu-laptop-1,
+// then gpu-laptop-6, did; both decommissioned 2026-12-02). Shown under Services on a
+// box that carries it, with Pause and Resume. A pause holds through reboots and
 // redeploys until Resume (see voice_report() in app.py).
 async function loadVoice(services) {
   const box = $("#voicebox");

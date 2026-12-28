@@ -1,7 +1,7 @@
 """Personal machines -- gpu-desktop-2 under somebody's desk, gpu-desktop-1 when its
-owner is at the keyboard, gpu-laptop-2's gaming rig, apu-tablet-2 (the Z13 someone
-sits at; apu-tablet-1, the other Z13, stopped being personal when it became a
-Fedora fleet box on 2026-09-16), mac-laptop-2 (the M4 that sleeps) -- stay full
+owner is at the keyboard, gpu-laptop-2's gaming rig, mac-laptop-2 (the M4 that sleeps;
+apu-tablet-1, a Z13, stopped being personal when it became a Fedora fleet box
+on 2026-09-16) -- stay full
 members of the fleet:
 registered, warm with whatever their owner is running, answering when
 asked. What they must never do is get PLANNED for: the router should not
@@ -65,28 +65,54 @@ def _isolate_preload_state():
 
 
 # ---------------------------------------------------------------------------
-# host_reserved / DEFAULT_SPECS: exactly the nine personal machines
+# host_reserved / DEFAULT_SPECS: exactly the seven personal machines, plus the
+# two boxes reserved by role (blackbox, the CPU standby; autobot, the CPU 9B
+# worker, which left the fleet on 2026-12-19 but keeps its row, as the other
+# retired boxes do)
 # ---------------------------------------------------------------------------
 
 class TestHostReservedDefaultSpecs:
     def test_default_specs_marks_exactly_the_personal_machines(self):
         # gpu-laptop-5 joined on 2026-09-26 Not in use (peers.json routed:
         # false); `reserve` governs it once someone drags it into the order.
-        # gpu-laptop-6 joined on 2026-10-11 as a reserve box from the start: the
-        # laptop this repo is edited from, so somebody is always at it.
         # npu-box-1 joined on 2026-10-14 Not in use, and reserve for after: it is
         # another agent's brain first and serves one request at a time.
-        reserved = {"apu-tablet-2", "gpu-desktop-2", "gpu-laptop-2", "gpu-desktop-1",
-                    "gpu-laptop-3", "mac-laptop-2", "gpu-laptop-4", "gpu-laptop-5", "gpu-laptop-6", "npu-box-1"}
+        # blackbox (2026-10-24) is nobody's personal machine: it is reserved
+        # by ROLE, the CPU-only standby that keeps a copy of every sub-40B
+        # model and must be chosen only when every non-reserve box is
+        # saturated or cooling.
+        # autobot (2026-12-10) is reserved by role too: one 16 GB stick on
+        # four Zen 2 cores, the slowest box in the fleet and the last resort.
+        # It left the fleet on 2026-12-19 (a Fedora dev workstation now); the
+        # row is kept, like apu-tablet-1's and mac-laptop-1's.
+        reserved = {"gpu-desktop-2", "gpu-laptop-2", "gpu-desktop-1",
+                    "gpu-laptop-3", "mac-laptop-2", "gpu-laptop-4", "gpu-laptop-5", "npu-box-1",
+                    "blackbox", "autobot"}
         # apu-tablet-1 left this set on 2026-09-16: on Fedora it is a fleet box
         # sharing the writing lane with apu-box-1, not a machine someone sits at.
-        not_reserved = {"apu-box-1", "apu-tablet-1", "mac-laptop-1", "gpu-laptop-1", "mac-desktop-1",
-                         "cpu-box-1", "server-1", "mini-pc-1", "hub"}
+        # `server-2` (2026-12-25) has server-1's roles and rank and is not
+        # reserved either; server-1's row is kept, as the retired boxes' are.
+        not_reserved = {"apu-box-1", "apu-tablet-1", "mac-laptop-1", "mac-desktop-1",
+                         "cpu-box-1", "server-1", "server-2", "mini-pc-1", "hub"}
         assert reserved | not_reserved == set(gw.DEFAULT_SPECS)
         for host in reserved:
             assert gw.DEFAULT_SPECS[host].get("reserve") is True, host
         for host in not_reserved:
             assert not gw.DEFAULT_SPECS[host].get("reserve"), host
+
+    def test_autobot_is_a_fallback_reserve_box(self, monkeypatch):
+        """autobot joined on 2026-12-10 with a hand-written override on the hub
+        (/var/lib/llmstack/specs.json). The built-in row must say exactly what
+        that override says, so that deleting the override changes no routing."""
+        assert gw.DEFAULT_SPECS["autobot"] == {
+            "ram_gb": 16, "vram_gb": 0, "mem_bw_gbs": 17, "gpu_tflops": 0,
+            "cpu": "Ryzen 3 4300U", "gpu": "", "klass": "fallback",
+            "reserve": True}
+        # Read through the real accessors, on the built-in sheet alone (a
+        # specs.json on the machine running the suite is not what is tested).
+        monkeypatch.setattr(gw, "load_specs", lambda: gw.DEFAULT_SPECS)
+        assert gw.host_reserved("autobot") is True
+        assert gw.host_class("autobot") == "fallback"
 
     def test_host_reserved_reads_the_spec_sheets_flag(self, monkeypatch):
         monkeypatch.setattr(gw, "load_specs", lambda: {

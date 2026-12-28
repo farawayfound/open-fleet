@@ -89,6 +89,7 @@ def test_host_status_survives_a_missing_model_volume(volume_gone):
     assert hs["cpu_count"] >= 1
 
 
+@pytest.mark.usefixtures("no_systemd")
 def test_admin_status_stays_200_with_no_model_volume(client, admin_headers,
                                                      volume_gone):
     """The endpoint the hub polls. A 500 here IS the box going offline."""

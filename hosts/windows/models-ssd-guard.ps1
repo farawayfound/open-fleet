@@ -6,7 +6,8 @@
 #
 # WHY THIS EXISTS
 #
-# Two boxes keep their weights on an external SSD: apu-tablet-2 on a SanDisk
+# Two boxes kept their weights on an external SSD: apu-tablet-2 (given away
+# 2026-12-02) on a SanDisk
 # Extreme (label `Extreme SSD`) and apu-tablet-1 on an ORICO enclosure (label
 # `ORICO`), both exFAT, both mapped to D:. The drive LETTER is load-bearing
 # config -- `gateway.env.cmd`, `state\llama-swap.yaml` and `state\models.json`

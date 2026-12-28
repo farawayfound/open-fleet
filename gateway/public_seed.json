@@ -12,7 +12,7 @@
   "fleet_ids": ["gemma4:e4b"], "allow_primary": 0, "allow_worker": 1, "ctx_max": 32768, "ctx_default": 16384, "sort": 40,
   "description": "Gemma 4 'effective 4B' -- small, quick, image input included. Good for sub-tasks and anything that has to run on-device."},
  {"public_id": "qwen3.8-27b", "family": "Qwen", "name": "Qwen 3.8 27B", "vendor": "Alibaba Qwen", "arch": "dense", "params_b": 27, "active_b": 27,
-  "fleet_ids": ["qwen3.8-27b"], "allow_primary": 1, "allow_worker": 0, "ctx_max": 262144, "ctx_default": 32768, "sort": 50,
+  "fleet_ids": ["qwen3.8-27b", "qwen3.8-27b:latest", "hf.co/ggml-org/Qwen3.8-27B-GGUF:Q4_K_M"], "allow_primary": 1, "allow_worker": 0, "ctx_max": 262144, "ctx_default": 32768, "sort": 50,
   "description": "Qwen's August 2026 dense flagship, and the one you can actually host: 262k trained context, image and video in, Apache 2.0. The fleet's strongest prose and reasoning model -- and its most verbose."},
  {"public_id": "qwen3.8-flash-next", "family": "Qwen", "name": "Qwen 3.8 Flash-Next", "vendor": "Alibaba Qwen", "arch": "moe", "params_b": 125, "active_b": 6,
   "fleet_ids": ["qwen3.8-flash-next"], "allow_primary": 1, "allow_worker": 0, "ctx_max": 262144, "ctx_default": 65536, "sort": 55,

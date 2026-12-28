@@ -66,16 +66,11 @@ def _set_meta(**by_host_fid: dict) -> None:
 
 class TestHostClass:
     def test_class_matrix(self, monkeypatch):
-        # gpu-laptop-1 carries an 8 GB card but is classed `small` on purpose
-        # since 2026-09-06: it is the Athena box, and as gpu-class it would
-        # be tier 0 for any model it holds in VRAM and jump server-1 and
-        # mac-desktop-1, the two boxes it is meant to sit behind.
-        assert gw.host_class("gpu-laptop-1") == "small"
         assert gw.host_class("mac-laptop-1") == "gpu"
         assert gw.host_class("apu-box-1") == "big"
         assert gw.host_class("server-1") == "small"
         assert gw.host_class("cpu-box-1") == "fallback"
-        assert gw.host_class("hub") == "hub"
+        assert gw.host_class("hub") == "small"  # serves the 9B itself since 2026-12-20
         assert gw.host_class("some-unlisted-box") == "unknown"
 
         # A peer the spec sheet has an override for, but no explicit klass --
@@ -102,23 +97,9 @@ class TestHostTierOwnerRules:
         # A model that fits a gpu-class box's card outright beats the big box
         # even when apu-box-1 already holds it resident -- residency is a
         # tiebreak inside a tier, not a way to jump one. mac-laptop-1 is the
-        # example since 2026-09-06; gpu-laptop-1, which used to be, is classed
-        # `small` now (see the next test).
+        # example.
         _set_meta(**{"mac-laptop-1|m": {"fit": "vram"}, "apu-box-1|m": {"fit": "spill"}})
         assert gw.host_tier("mac-laptop-1", "m", "primary") < gw.host_tier("apu-box-1", "m", "primary")
-
-    def test_zephyrus_is_the_last_always_on_box_even_when_the_model_fits(self):
-        # The Athena box (2026-09-06): for anything that is not Athena it
-        # answers only after server-1 and mac-desktop-1. A model fitting its 8 GB
-        # card no longer earns it tier 0 -- it shares the small tier with
-        # them, and its rank (always_on 4) sorts it behind both. apu-box-1 stays
-        # ahead of the whole small tier for a primary request.
-        _set_meta(**{"gpu-laptop-1|m": {"fit": "vram"}, "apu-box-1|m": {"fit": "spill"}})
-        z = gw.host_tier("gpu-laptop-1", "m", "primary")
-        assert z > gw.host_tier("apu-box-1", "m", "primary")
-        assert z > gw.host_tier("server-1", "m", "primary")
-        assert z > gw.host_tier("mac-desktop-1", "m", "primary")
-        assert z < gw.host_tier("cpu-box-1", "m", "primary")
 
     def test_pipedream_vram_beats_ai_max(self):
         _set_meta(**{"gpu-desktop-2|m": {"fit": "vram"}, "apu-box-1|m": {"fit": ""}})
@@ -173,7 +154,7 @@ class TestHostTierOwnerRules:
     def test_nanobot_last_in_every_role(self):
         for role in ("primary", "worker"):
             small_box = gw.host_tier("cpu-box-1", "m", role)
-            for h in ("apu-box-1", "server-1", "mac-desktop-1", "mini-pc-1", "gpu-laptop-1"):
+            for h in ("apu-box-1", "server-1", "mac-desktop-1", "mini-pc-1", "mac-laptop-1"):
                 assert gw.host_tier(h, "m", role) < small_box
 
     def test_unlisted_host_is_unknown_class_tier1_for_primary(self):
@@ -187,10 +168,9 @@ class TestHostTierOwnerRules:
         by any machine except apu-box-1"), so it sits behind apu-box-1 even here:
         a CPU-only DDR4 box preempting 96 GB of VRAM would be the one place
         this policy made a request slower on purpose."""
-        # gpu-laptop-1 moved from the front of this order to behind mac-desktop-1 on
-        # 2026-09-06 (the Athena box; see test_zephyrus_is_the_last_always_on_box).
-        order = ["server-1", "mac-desktop-1", "gpu-laptop-1", "mini-pc-1"]
-        _set_meta(**{"gpu-laptop-1|m": {"fit": "vram"}})
+        # gpu-class boxes are not in this order: the gpu rules rank them
+        # instead (test_mb_pro_vram_beats_ai_max).
+        order = ["server-1", "mac-desktop-1", "mini-pc-1"]
         tiers = [gw.host_tier(h, "m", "worker") for h in order]
         assert tiers == sorted(tiers)
         ai_max = gw.host_tier("apu-box-1", "m", "worker")
@@ -286,7 +266,7 @@ class TestSaturationAndCooldown:
         # slots; apu-box-1 is the lower-tier box (big, tier 1) but only 1 job
         # waiting past its 1 slot. Queue depth is compared before tier/rank,
         # so the LESS busy, lower-tier box goes first. (mac-laptop-1 plays the
-        # gpu-class part since 2026-09-06; gpu-laptop-1 is `small` now.)
+        # gpu-class part.)
         gw._routes_cache["cap"] = {("mac-laptop-1", "m"): 2, ("apu-box-1", "m"): 1}
         gw._routes_cache["running"] = {}
         gw._routes_cache["meta"] = {
@@ -392,15 +372,15 @@ class TestOverflowSlowdown:
 
 class TestNeedCtx:
     async def test_need_ctx_demotes_known_small_ceiling_not_unknown(self):
-        _set_meta(**{"gpu-laptop-1|m": {"fit": "vram"}, "gpu-desktop-2|m": {"fit": "vram"}})
+        _set_meta(**{"mac-laptop-1|m": {"fit": "vram"}, "gpu-desktop-2|m": {"fit": "vram"}})
         gw._routes_cache["cap"] = {}
         gw._routes_cache["running"] = {}
-        gw._routes_cache["ctx"] = {("gpu-laptop-1", "m"): 4096}  # known and small
+        gw._routes_cache["ctx"] = {("mac-laptop-1", "m"): 4096}  # known and small
         # gpu-desktop-2 reports nothing for this pair -- host_model_ctx() reads
         # that as "unknown", not as zero, and must not be demoted for it.
         out = await gw._score_host_model_pairs(
-            [("gpu-laptop-1", "m"), ("gpu-desktop-2", "m")], role="primary", need_ctx=8192)
-        assert out == [("gpu-desktop-2", "m"), ("gpu-laptop-1", "m")]
+            [("mac-laptop-1", "m"), ("gpu-desktop-2", "m")], role="primary", need_ctx=8192)
+        assert out == [("gpu-desktop-2", "m"), ("mac-laptop-1", "m")]
 
 
 # ---------------------------------------------------------------------------
@@ -497,30 +477,30 @@ class TestBusyFallback:
         # needs no fallback at all under the default not_resident policy.
         # nemotron3.5-lightning-30b (same active_b=3, diff 0) is resident on
         # apu-box-1 but apu-box-1 is ALSO saturated. gemma4-26b-a4b (active_b=4,
-        # diff 1) is not resident anywhere, but gpu-laptop-1 can load it and has
+        # diff 1) is not resident anywhere, but mac-laptop-1 can load it and has
         # a free slot right now.
         gw._routes_cache.update(
             t=time.time(), map={},
             cands={
                 "qwen3.6-35b": ["gpu-desktop-1"],
                 "nemotron3.5-lightning-30b": ["apu-box-1"],
-                "gemma-4-26b": ["gpu-laptop-1"], "gemma4:26b": ["gpu-laptop-1"],
+                "gemma-4-26b": ["mac-laptop-1"], "gemma4:26b": ["mac-laptop-1"],
             },
             cap={
                 ("gpu-desktop-1", "qwen3.6-35b"): 1,
                 ("apu-box-1", "nemotron3.5-lightning-30b"): 1,
-                ("gpu-laptop-1", "gemma-4-26b"): 1, ("gpu-laptop-1", "gemma4:26b"): 1,
+                ("mac-laptop-1", "gemma-4-26b"): 1, ("mac-laptop-1", "gemma4:26b"): 1,
             },
             running={
                 "gpu-desktop-1": {"qwen3.6-35b"},
                 "apu-box-1": {"nemotron3.5-lightning-30b"},
-                "gpu-laptop-1": set(),
+                "mac-laptop-1": set(),
             },
             meta={
                 ("gpu-desktop-1", "qwen3.6-35b"): {"fit": "vram"},
                 ("apu-box-1", "nemotron3.5-lightning-30b"): {"fit": "vram"},
-                ("gpu-laptop-1", "gemma-4-26b"): {"fit": "vram"},
-                ("gpu-laptop-1", "gemma4:26b"): {"fit": "vram"},
+                ("mac-laptop-1", "gemma-4-26b"): {"fit": "vram"},
+                ("mac-laptop-1", "gemma4:26b"): {"fit": "vram"},
             },
         )
         gw._inflight.update({"gpu-desktop-1": 1, "apu-box-1": 1})
@@ -556,14 +536,14 @@ class TestBusyFallback:
 
     async def test_all_candidates_saturated_declines_rather_than_swap_queues(
             self, frozen_routes):
-        # gpu-laptop-1 (gemma4-26b-a4b's only free home in the base fixture) is
+        # mac-laptop-1 (gemma4-26b-a4b's only free home in the base fixture) is
         # now ALSO saturated: every candidate for both the requested row and
         # its best-ranked substitute has no free decode slot anywhere. A
         # swap here would only trade one queue for another -- the "buys
         # nothing" guard must decline it and return None, not force the
         # best-ranked (but equally stuck) candidate through anyway.
         self._setup()
-        gw._inflight["gpu-laptop-1"] = 1
+        gw._inflight["mac-laptop-1"] = 1
         cat = gw.public_catalogue(force=True)["by_public"]
         req_row = cat["qwen3.6-35b-a3b"]
         assert await gw.pick_fallback(req_row, "primary", gw.get_public_settings()) is None
@@ -632,17 +612,17 @@ class TestResolveTargets:
         # gemma4-26b-a4b's two fleet ids are served by two different hosts;
         # resolve_targets has to rank them against each other in one list.
         gw._routes_cache["cands"] = {
-            "gemma-4-26b": ["gpu-laptop-1"], "gemma4:26b": ["cpu-box-1"],
+            "gemma-4-26b": ["mac-laptop-1"], "gemma4:26b": ["cpu-box-1"],
         }
         gw._routes_cache["running"] = {}
         gw._routes_cache["cap"] = {}
-        _set_meta(**{"gpu-laptop-1|gemma-4-26b": {"fit": "vram"}})
+        _set_meta(**{"mac-laptop-1|gemma-4-26b": {"fit": "vram"}})
         out = await gw.resolve_targets("gemma4-26b-a4b", role="primary")
-        assert out == [("gpu-laptop-1", "gemma-4-26b"), ("cpu-box-1", "gemma4:26b")]
+        assert out == [("mac-laptop-1", "gemma-4-26b"), ("cpu-box-1", "gemma4:26b")]
 
         # A plain fleet id outside the public catalogue falls back to
         # model_hosts()'s own candidate list instead.
-        gw._routes_cache["cands"] = {"some-private-model": ["gpu-laptop-1", "cpu-box-1"]}
-        _set_meta(**{"gpu-laptop-1|some-private-model": {"fit": "vram"}})
+        gw._routes_cache["cands"] = {"some-private-model": ["mac-laptop-1", "cpu-box-1"]}
+        _set_meta(**{"mac-laptop-1|some-private-model": {"fit": "vram"}})
         out2 = await gw.resolve_targets("some-private-model", role="primary")
-        assert out2 == [("gpu-laptop-1", "some-private-model"), ("cpu-box-1", "some-private-model")]
+        assert out2 == [("mac-laptop-1", "some-private-model"), ("cpu-box-1", "some-private-model")]

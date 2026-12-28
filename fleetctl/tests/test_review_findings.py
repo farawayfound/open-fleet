@@ -581,10 +581,13 @@ class TestPushShTargetsAreStable:
         assert '${2:-user@100.64.0.113}' in text
         assert '${2:-user@apu-box-1}' not in text
 
-    def test_zephyrus_defaults_to_its_tailnet_address(self, repo):
+    def test_no_default_is_a_bare_mdns_name(self, repo):
+        """gpu-laptop-1 was the second box this was written for; its case left
+        push.sh when the box was retired (2026-11-21). What the test was
+        about stays: no default target is an mDNS name."""
         text = self._text(repo)
-        assert '${2:-user@100.64.0.36}' in text
         assert '${2:-user@box.local}' not in text
+        assert ".local}" not in text
 
     def test_the_admin_token_path_is_not_a_dead_session_scratchpad(self, repo):
         text = self._text(repo)
@@ -597,8 +600,11 @@ class TestPushShTargetsAreStable:
 
 
 # --------------------------------------------------------------------------
-class TestUbserverBootstrapHasAFirewallAndNarrowerGrants:
-    """server-1's bootstrap installed no network-layer restriction at all
+class TestTheAdoptedBoxBootstrapHasAFirewallAndNarrowerGrants:
+    """(The script is `server-2`'s since 2026-12-25, when it took over every role
+    of server-1; the finding below was made on server-1.)
+
+    server-1's bootstrap installed no network-layer restriction at all
     (the break-glass admin token and Cockpit were reachable from the whole
     LAN), and its models-directory grant went to `o+` (every local account)
     a line after already granting the narrower `g+` access the usermod
@@ -606,9 +612,9 @@ class TestUbserverBootstrapHasAFirewallAndNarrowerGrants:
     runs on a rebuild) -- it reads the checked-in text."""
 
     def _text(self, repo):
-        path = repo / "hosts" / "server-1" / "bootstrap.sh"
+        path = repo / "hosts" / "server-2" / "bootstrap.sh"
         if not path.is_file():
-            pytest.skip("no hosts/server-1/bootstrap.sh in this checkout")
+            pytest.skip("no hosts/server-2/bootstrap.sh in this checkout")
         return path.read_text(encoding="utf-8")
 
     def test_ufw_default_denies_incoming_and_allows_tailnet_and_ssh(self, repo):
@@ -629,9 +635,9 @@ class TestUbserverBootstrapHasAFirewallAndNarrowerGrants:
                                "and Git Bash cannot source a C:\\ path; the fleet's bash boxes "
                                "are covered by the ubuntu/macos legs of the matrix")
     def test_the_script_still_parses_as_bash(self, repo):
-        path = repo / "hosts" / "server-1" / "bootstrap.sh"
+        path = repo / "hosts" / "server-2" / "bootstrap.sh"
         if not path.is_file():
-            pytest.skip("no hosts/server-1/bootstrap.sh in this checkout")
+            pytest.skip("no hosts/server-2/bootstrap.sh in this checkout")
         if shutil.which("bash") is None:
             pytest.skip("no bash to check syntax with")
         subprocess.run(["bash", "-n", str(path)], check=True, timeout=10)

@@ -1,7 +1,9 @@
 """The voice node on the dashboard: visible where it exists, pausable, and a
 pause that stays a pause.
 
-gpu-laptop-1 carries llm-voice (STT/TTS on :8600) beside its gateway. What is
+A voice node carries llm-voice (STT/TTS on :8600) beside its gateway (no
+current box does: gpu-laptop-1, then gpu-laptop-6, did, and were decommissioned
+2026-12-02; the support stays as dormant generic code). What is
 pinned here:
 
   * GET /admin/api/voice reports the node's units, readiness and any live
@@ -226,13 +228,6 @@ class TestTheMovingPartsAgree:
             assert f"/usr/bin/systemctl {verb} {gw.VOICE_UNIT}.service" in grants
         # ...and only where the node AND its guard are installed.
         assert f"/etc/systemd/system/{gw.VOICE_GUARD}.service" in grants
-
-    def test_the_unit_refuses_to_start_under_the_gateways_marker(self):
-        path = REPO / "hosts" / "gpu-laptop-1" / "voice" / "llm-voice.service"
-        if not path.exists():
-            pytest.skip("the voice node's unit is not part of the public export")
-        unit = path.read_text()
-        assert f"ConditionPathExists=!/var/lib/llmstack/{gw.VOICE_PAUSED.name}" in unit
 
     def test_logs_take_the_voice_units(self, client, admin_headers):
         r = client.get("/admin/api/logs", params={"unit": "llm-voice"}, headers=admin_headers)

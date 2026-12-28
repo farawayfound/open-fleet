@@ -73,8 +73,23 @@ def demo_fleet(monkeypatch, client):
     # The shipped default moved to mac-desktop-1/server-1 on 2026-09-06 (gpu-laptop-1
     # became the Athena box), so the fixture pins the preference it was
     # written for rather than inheriting whatever the default is this week.
-    gw.set_public_settings({"demo_prefer_hosts": ["gpu-laptop-1"]})
+    # Likewise the exclusions: the two big boxes this fleet is built around
+    # (mac-laptop-1 left the shipped default when it was retired, 2026-11-22).
+    gw.set_public_settings({"demo_prefer_hosts": ["gpu-laptop-1"],
+                            "demo_exclude_hosts": ["apu-box-1", "mac-laptop-1"]})
     return gw._routes_cache
+
+
+def test_the_shipped_demo_hosts_are_the_always_on_core():
+    """mac-desktop-1 then mini-pc-1; `server-2` (Athena's persona box since 2026-12-25,
+    server-1 before it) and apu-box-1 (one model slot, Flash-Next's) are never the
+    demo's; no retired box named."""
+    d = gw.DEFAULT_PUBLIC_SETTINGS
+    assert d["demo_prefer_hosts"] == ["mac-desktop-1", "mini-pc-1"]
+    assert set(d["demo_exclude_hosts"]) == {"apu-box-1", "server-2"}
+    retired = {"gpu-laptop-6", "gpu-laptop-2", "mac-laptop-1", "gpu-laptop-1", "apu-tablet-1", "apu-tablet-2",
+               "gpu-laptop-3", "gpu-desktop-2", "gpu-laptop-4", "mac-laptop-2"}
+    assert not retired & set(d["demo_prefer_hosts"] + d["demo_exclude_hosts"])
 
 
 def _sse_chunks(*texts: str, usage: dict | None = None) -> list[bytes]:
@@ -533,6 +548,79 @@ class TestChat:
         seed = {r["public_id"]: r for r in gw.load_public_models_seed()}
         fids = seed["qwen3.8-9b-distill"]["fleet_ids"]
         assert "qwen3.8-9B" in fids and "hf.co/empero-ai/Qwen3.8-9B-Distill-GGUF:Q4_K_M" in fids
+
+
+# ---------------------------------------------------------------------------
+# lanes: the demo is an anonymous visitor's, so it yields to every key's work
+# ---------------------------------------------------------------------------
+
+class TestTheDemoIsBackgroundWorkOnAPeer:
+    """demo_stream's peer hop sent no x-fleet-lane, and a peer reads the hub's
+    key as interactive: the demo was interactive work there, free to take a
+    reserved slot and to stop a background job. It now says background, and a
+    peer that declines or stops it for that reason is busy, not broken."""
+
+    @staticmethod
+    def _post(client):
+        return client.post("/public/api/demo", headers=DEMO_HEADERS,
+                           json={"messages": [{"role": "user", "content": "hi"}]})
+
+    @staticmethod
+    def _fake(monkeypatch, answers: dict, calls: list):
+        async def fake_send(self, request, stream=False, **kw):
+            if _not_chat(request):
+                raise httpx.ConnectError("not a demo request", request=request)
+            host = request.url.host
+            calls.append((host, request.headers.get(gw.LANE_HEADER)))
+            spec = answers[host]
+            if isinstance(spec, tuple):
+                status, body = spec
+                return httpx.Response(status, request=request, json=body)
+            resp = httpx.Response(200, request=request,
+                                  headers={"content-type": "text/event-stream"})
+
+            async def it():
+                for c in spec:
+                    yield c
+            resp.aiter_bytes = it
+            return resp
+        monkeypatch.setattr(httpx.AsyncClient, "send", fake_send)
+
+    def test_the_hop_is_sent_in_the_background_lane(self, client, demo_fleet, monkeypatch):
+        calls: list = []
+        self._fake(monkeypatch, {"gpu-laptop-1": _sse_chunks("ok")}, calls)
+        r = self._post(client)
+        assert r.status_code == 200 and calls == [("gpu-laptop-1", "background")]
+
+    @pytest.mark.parametrize("status,kind", [(409, "lane_yield"), (503, "lane_preempted")])
+    def test_a_peer_that_yields_or_stops_it_is_not_cooled_and_the_next_box_answers(
+            self, client, demo_fleet, monkeypatch, status, kind):
+        calls: list = []
+        err = {"error": {"message": "x", "type": kind, "code": kind}}
+        self._fake(monkeypatch, {"gpu-laptop-1": (status, err), "mac-desktop-1": _sse_chunks("fine")}, calls)
+        r = self._post(client)
+        assert [c[0] for c in calls] == ["gpu-laptop-1", "mac-desktop-1"]
+        assert "".join(e["text"] for e in _events(r.text) if e["type"] == "delta") == "fine"
+        assert not gw.host_cooling("gpu-laptop-1"), "a lane decline is not a failure"
+
+    @pytest.mark.parametrize("status,kind", [(409, "lane_yield"), (503, "lane_preempted")])
+    def test_the_last_box_declining_ends_in_an_error_frame_and_no_cooldown(
+            self, client, demo_fleet, monkeypatch, status, kind):
+        calls: list = []
+        err = {"error": {"message": "x", "type": kind, "code": kind}}
+        self._fake(monkeypatch, {"gpu-laptop-1": (503, err), "mac-desktop-1": (status, err)}, calls)
+        r = self._post(client)
+        ev = _events(r.text)
+        assert [c[0] for c in calls] == ["gpu-laptop-1", "mac-desktop-1"]
+        assert ev[-1]["type"] == "error" and ev[-1]["code"] == "upstream"
+        assert not gw.host_cooling("gpu-laptop-1") and not gw.host_cooling("mac-desktop-1")
+
+    def test_an_ordinary_503_still_cools_the_box(self, client, demo_fleet, monkeypatch):
+        calls: list = []
+        self._fake(monkeypatch, {"gpu-laptop-1": (503, {"error": {"message": "boom"}}),
+                                 "mac-desktop-1": _sse_chunks("fine")}, calls)
+        self._post(client)
+        assert gw.host_cooling("gpu-laptop-1")
 
 
 # ---------------------------------------------------------------------------

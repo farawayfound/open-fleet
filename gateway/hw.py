@@ -25,6 +25,7 @@ installer just calls the default form.
 from __future__ import annotations
 
 import json
+import os
 import platform
 import plistlib
 import shutil
@@ -216,6 +217,82 @@ def amdgpu_fdinfo_busy_percent(pdev: str | None, *,
     return max(0.0, min(100.0, round(pct, 1)))
 
 
+def _amdgpu_devices(drm_root: Path) -> list[Path]:
+    """The device directory of every amdgpu card under `drm_root`: the ones
+    that carry gpu_busy_percent, which is what amdgpu_stats() has always used
+    to tell a GPU from a connector (card1-eDP-1/device has none)."""
+    return [card / "device" for card in sorted(drm_root.glob("card[0-9]*"))
+            if (card / "device" / "gpu_busy_percent").exists()]
+
+
+def _discrete_amdgpu(dev: Path) -> bool:
+    """Whether an amdgpu device is a discrete card rather than an APU's own
+    GPU. amdgpu creates mem_info_vram_vendor only when the VBIOS names the
+    VRAM's maker -- GDDR soldered to a board -- and hides it on an APU, whose
+    "VRAM" is a carve-out of system memory. Read on the fleet 2026-11-06:
+    present ("samsung") on gpu-laptop-1's RX 6700S; absent on gpu-laptop-1's Radeon
+    680M, apu-box-1's 8060S, server-1's 680M and cpu-box-1's iGPU. Only the file's
+    existence is checked -- a stat, which on sysfs runs no driver code."""
+    return (dev / "mem_info_vram_vendor").exists()
+
+
+def amdgpu_ignored_devices(drm_root: Path = Path("/sys/class/drm")) -> set[str]:
+    """Resolved sysfs paths of the amdgpu devices this module must not read:
+    an APU's integrated GPU on a box that also has a discrete amdgpu card.
+    Empty on every box with one kind only, which is all of them but gpu-laptop-1.
+
+    Why not read it: on that APU (Rembrandt, Radeon 680M) every
+    gpu_busy_percent, power1_average, freq1_input and temp1_input read is a
+    message to the SoC's System Management Unit asking for its metrics table,
+    and nothing about an iGPU that serves no model is worth one. gpu-laptop-1,
+    2026-11-06: polled about once a second around the clock (this module per
+    status request, psutil's hwmon walk, gpu-laptop-1-power.sh), the SMU stopped
+    answering a TransferTableSmu2Dram(metrics) at 10:10:51 MST
+    (C2PMSG_66=0xF, param 7), the iGPU's sdma0 ring timed out, both GPU
+    resets failed ("Failed to disallow df cstate", -62), and the box froze
+    solid at 18:03:54. The SMU is the SoC's, not the GPU's, so the hardware
+    watchdog's reset never completed either -- it took a hand on the power
+    button 4 h 45 m later. The discrete card's SMU is its own and stays read.
+
+    A discrete card whose VBIOS names no VRAM vendor reads as integrated; then
+    no card counts as discrete and nothing is ignored -- the old behaviour,
+    never a blind box."""
+    devs = _amdgpu_devices(drm_root)
+    if not any(_discrete_amdgpu(d) for d in devs):
+        return set()
+    return {os.path.realpath(d) for d in devs if not _discrete_amdgpu(d)}
+
+
+def hwmon_temps(skip: set[str], hwmon_root: Path = Path("/sys/class/hwmon")) -> dict[str, float]:
+    """{"chip:label": degrees C} from every hwmon whose device is not in
+    `skip`, keyed as host_status() keys psutil.sensors_temperatures(): chip
+    name, colon, the sensor's label or "t"; zero readings dropped. It exists
+    because psutil cannot be told to leave a chip alone, and its walk reads
+    temp1_input on every hwmon -- an integrated amdgpu's included, which is
+    one SMU metrics request per call (see amdgpu_ignored_devices). A skipped
+    hwmon is matched on its `device` link BEFORE anything inside it is
+    opened, the way gpu-laptop-1's resilience heartbeat does it."""
+    out: dict[str, float] = {}
+    for hw in sorted(hwmon_root.glob("hwmon*")):
+        if os.path.realpath(hw / "device") in skip:
+            continue
+        try:
+            name = (hw / "name").read_text().strip()
+        except OSError:
+            continue
+        for inp in sorted(hw.glob("temp*_input")):
+            milli = _read_int(inp)
+            if not milli:
+                continue
+            base = inp.name[: -len("_input")]
+            try:
+                label = (hw / (base + "_label")).read_text().strip()
+            except OSError:
+                label = ""
+            out[name + ":" + (label or "t")] = milli / 1000.0
+    return out
+
+
 def amdgpu_stats(drm_root: Path = Path("/sys/class/drm"),
                  meminfo: Path = Path("/proc/meminfo")) -> list[dict]:
     """Read amdgpu telemetry straight from sysfs -- no ROCm runtime needed.
@@ -248,15 +325,22 @@ def amdgpu_stats(drm_root: Path = Path("/sys/class/drm"),
     models `fit`, the fleet page's gauge -- reads vram_total, so folding here
     is folding once.
 
+    An integrated GPU beside a discrete amdgpu card is left out altogether --
+    not read, not reported (amdgpu_ignored_devices says why: on gpu-laptop-1 each
+    read was a request to the SoC's SMU, and the SMU wedged). Reporting only
+    the discrete card is also the honest VRAM figure: the iGPU's 512 MB
+    carve-out was being summed into gpu-laptop-1's total.
+
     `drm_root` and `meminfo` are seams for the tests, which cannot fake /sys
     or /proc.
     """
     out = []
     mem_total = _mem_total_bytes(meminfo)
-    for card in sorted(drm_root.glob("card[0-9]*")):
-        dev = card / "device"
-        if not (dev / "gpu_busy_percent").exists():
+    ignored = amdgpu_ignored_devices(drm_root)
+    for dev in _amdgpu_devices(drm_root):
+        if ignored and os.path.realpath(dev) in ignored:
             continue
+        card = dev.parent
         vram_total = _read_int(dev / "mem_info_vram_total")
         vram_used = _read_int(dev / "mem_info_vram_used")
         gtt_used = _read_int(dev / "mem_info_gtt_used")
@@ -366,8 +450,20 @@ def nvidia_stats(nvsmi: str | None = None) -> list[dict]:
     return out
 
 
-_wingpu_cache: dict[str, Any] = {"t": 0.0, "gpus": []}
+_wingpu_cache: dict[str, Any] = {"t": 0.0, "gpus": [], "ok": False}
 WIN_GPU_TTL = 10.0
+# An EMPTY reading is cached too, and for longer. The cache used to hold only
+# while a card had been found, so a Windows box with no GPU worth the name --
+# blackbox, whose 512 MB iGPU carve the size filter below drops -- re-ran the
+# whole PowerShell round trip on EVERY telemetry call: synchronously, inside
+# the event loop, two to three seconds each, back to back as the hub polled,
+# and the gateway never got to answer /health inside the self-watchdog's 10 s
+# (2026-10-24: "busy, not dead" for an hour, then restart loops). A box does
+# not grow a GPU between polls, so a successful empty reading holds for five
+# minutes; a round trip that itself failed (no counters, no PowerShell) is
+# retried sooner, since that is a condition that can clear.
+WIN_GPU_EMPTY_TTL = 300.0
+WIN_GPU_FAIL_TTL = 60.0
 
 # One PowerShell round trip for everything Windows will tell us about a GPU
 # without vendor tooling. Written as a single script because starting
@@ -474,9 +570,17 @@ def windows_gpu_stats() -> list[dict]:
     invented. Cached for WIN_GPU_TTL because it costs a PowerShell start."""
     if platform.system() != "Windows":
         return []
-    if _wingpu_cache["gpus"] and time.time() - _wingpu_cache["t"] < WIN_GPU_TTL:
-        return _wingpu_cache["gpus"]
+    if _wingpu_cache["t"]:
+        if _wingpu_cache["gpus"]:
+            ttl = WIN_GPU_TTL
+        elif _wingpu_cache.get("ok"):
+            ttl = WIN_GPU_EMPTY_TTL
+        else:
+            ttl = WIN_GPU_FAIL_TTL
+        if time.time() - _wingpu_cache["t"] < ttl:
+            return _wingpu_cache["gpus"]
     gpus: list[dict] = []
+    ok = False
     try:
         p = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", _WIN_GPU_PS],
@@ -515,9 +619,10 @@ def windows_gpu_stats() -> list[dict]:
             # honest placeholder rather than dead weight.
             for g in gpus:
                 g["vram_used"] = None
+        ok = True
     except Exception:  # noqa: BLE001 -- no counters is just no telemetry
         gpus = []
-    _wingpu_cache.update(t=time.time(), gpus=gpus)
+    _wingpu_cache.update(t=time.time(), gpus=gpus, ok=ok)
     return gpus
 
 
